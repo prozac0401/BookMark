@@ -50,6 +50,7 @@ internal static class RecentTreeChecks
             "RT04 search expands all matched ancestor paths using a complete active snapshot");
         Search(form, "");
         assert(!Items(list).Any(item => item.Id == child.Id), "RT05 clearing search restores the user's collapsed branches");
+        assert(queries.Count == 1, "RT43 typing and clearing searches reuses the loaded tree without another repository read");
         Invoke(form, "ToggleBranch", parent);
 
         var invalid = Drag(form, parent.Id, grandchild.Id);
@@ -119,6 +120,86 @@ internal static class RecentTreeChecks
         DragFeedbackChecks(assert);
         DragProjectionChecks(assert);
         LoadRaces(parent, child, assert);
+        SearchEnterChecks(assert);
+    }
+
+    private static void SearchEnterChecks(Action<bool, string> assert)
+    {
+        var first = Make("Alpha", 3);
+        var folder = Make("Folder", 2) with { Target = new CapturedTarget(TargetKind.BookmarkFolder, "") };
+        var ancestor = Make("Legacy", 2, folder.Id);
+        var child = Make("Beta", 1, ancestor.Id);
+        var results = new SearchResults([first, folder, ancestor, child], false);
+        TaskCompletionSource<SearchResults>? delayed = null;
+        int reads = 0;
+        using var form = Create(_ =>
+        {
+            reads++;
+            return delayed?.Task ?? Task.FromResult(results);
+        });
+        Pump((Task)RecentType.GetMethod("OpenAsync")!.Invoke(form, null)!);
+        var search = Field<TextBox>(form, "_search");
+        var list = Field<ListBox>(form, "_items");
+        list.SelectedIndex = Index(list, first.Id);
+        var resumed = new List<Guid>();
+        RecentType.GetEvent("ResumeRequested")!.AddEventHandler(form, (Action<Bookmark>)(item => resumed.Add(item.Id)));
+
+        search.Text = "missing";
+        Invoke(form, "ProcessCmdKey", default(Message), Keys.Enter);
+        assert(resumed.Count == 0 && list.Items.Count == 0, "RT38 immediate Enter on an empty search result does not launch the previous selection");
+
+        search.Text = "Beta";
+        Invoke(form, "ProcessCmdKey", default(Message), Keys.Enter);
+        assert(resumed.SequenceEqual([child.Id]) && Items(list).Select(item => item.Id).SequenceEqual([folder.Id, ancestor.Id, child.Id]),
+            "RT39 immediate Enter opens the matching child while keeping its folder visible for context");
+
+        Point point = RowPoint(list, ancestor.Id);
+        Invoke(form, "HandleItemsMouseDown", new MouseEventArgs(MouseButtons.Left, 1, point.X, point.Y, 0), Keys.Control);
+        Mouse(form, "ItemsMouseUp", point);
+        search.Text = "Bet";
+        Invoke(form, "ProcessCmdKey", default(Message), Keys.Enter);
+        assert(resumed.SequenceEqual([child.Id, child.Id]) && Field<HashSet<Guid>>(form, "_selectedIds").SetEquals([ancestor.Id, child.Id]),
+            "RT40 Enter focuses a selected match while preserving a visible multi-selection that included its context-only ancestor");
+
+        assert(reads == 1, "RT44 immediate Enter projects the current query without loading the database again");
+        delayed = new TaskCompletionSource<SearchResults>();
+        Task refreshing = (Task)RecentType.GetMethod("ReloadAsync")!.Invoke(form, [true])!;
+        search.Text = "Alpha";
+        Invoke(form, "ProcessCmdKey", default(Message), Keys.Enter);
+        search.Text = "Beta";
+        delayed.SetResult(results);
+        Pump(refreshing);
+        Application.DoEvents();
+        assert(reads == 2 && Field<string>(form, "_displayedQuery") == "Beta" && resumed.SequenceEqual([child.Id, child.Id]),
+            "RT41 changing the query cancels Enter while new results are loading");
+
+        delayed = null;
+        var captured = Make("New document", 4);
+        results = new SearchResults([captured, .. results.Items], false);
+        RecentType.GetMethod("Replace")!.Invoke(form, [captured]);
+        Search(form, "New document");
+        Search(form, "New doc");
+        assert(reads == 3 && Items(list).Single().Id == captured.Id,
+            "RT45 the next search includes a capture deferred while the list was open, then reuses the updated snapshot");
+
+        delayed = new TaskCompletionSource<SearchResults>();
+        refreshing = (Task)RecentType.GetMethod("ReloadAsync")!.Invoke(form, [true])!;
+        search.Text = "Alpha";
+        Invoke(form, "ProcessCmdKey", default(Message), Keys.Enter);
+        assert(reads == 4 && resumed.Count == 2, "RT46 Enter waits for an in-flight read without starting another one");
+        delayed.SetResult(results);
+        Pump(refreshing);
+        Application.DoEvents();
+        assert(resumed.SequenceEqual([child.Id, child.Id, first.Id]),
+            "RT47 an unchanged pending query opens its actual match exactly once after the read");
+
+        search.Text = "Beta";
+        var ime = search.GetType().GetMethod("WndProc", Private)!;
+        ime.Invoke(search, [Message.Create(search.Handle, 0x010D, 0, 0)]); // WM_IME_STARTCOMPOSITION
+        Invoke(form, "ProcessCmdKey", default(Message), Keys.Enter);
+        ime.Invoke(search, [Message.Create(search.Handle, 0x010E, 0, 0)]); // WM_IME_ENDCOMPOSITION
+        Invoke(form, "ProcessCmdKey", default(Message), Keys.Enter);
+        assert(resumed.SequenceEqual([child.Id, child.Id, first.Id]), "RT42 the Enter that confirms IME composition cannot launch a search result");
     }
 
     private static void DragFeedbackChecks(Action<bool, string> assert)
@@ -305,8 +386,9 @@ internal static class RecentTreeChecks
     private static void Search(Form form, string query)
     {
         Field<TextBox>(form, "_search").Text = query;
-        Field<System.Windows.Forms.Timer>(form, "_searchTimer").Stop();
-        Pump((Task)RecentType.GetMethod("ReloadAsync")!.Invoke(form, [true])!);
+        var timer = Field<System.Windows.Forms.Timer>(form, "_searchTimer");
+        typeof(System.Windows.Forms.Timer).GetMethod("OnTick", Private)!.Invoke(timer, [EventArgs.Empty]);
+        Application.DoEvents();
     }
     private static void Mouse(Form form, string method, Point point) => Invoke(form, method, Field<ListBox>(form, "_items"), new MouseEventArgs(MouseButtons.Left, 1, point.X, point.Y, 0));
     private static T Field<T>(object value, string name) => (T)RecentType.GetField(name, Private)!.GetValue(value)!;

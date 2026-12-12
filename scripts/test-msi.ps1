@@ -82,18 +82,16 @@ try {
     $components = ReadRows 'SELECT `Component`, `ComponentId`, `Directory_`, `Attributes`, `Condition`, `KeyPath` FROM `Component`'
     Assert (@($components | Where-Object { -not $_[1] }).Count -eq 0 -and @($components | ForEach-Object { $_[1] } | Select-Object -Unique).Count -eq $components.Count) 'Components have unique stable identities'
     Assert (@($components | Where-Object { ([int]$_[3] -band 4) -eq 0 }).Count -eq 0) 'Per-user components use registry key paths'
-    $startupComponent = @($components | Where-Object { $_[0] -eq 'StartupShortcut' })
-    Assert ($startupComponent.Count -eq 1 -and $startupComponent[0][4] -eq 'STARTUP_PREFERENCE <> "#0"') 'Startup default respects persisted opt-out on install and upgrade'
     $registry = ReadRows 'SELECT `Root`, `Key`, `Name` FROM `Registry`'
     Assert (@($registry | Where-Object { $_[0] -ne '1' -or -not $_[1].StartsWith('Software\WorkBookmark\Installer') }).Count -eq 0) 'Installer owns only its HKCU registration keys'
     $shortcuts = ReadRows 'SELECT `Shortcut`, `Directory_`, `Target`, `Description`, `Icon_` FROM `Shortcut`'
     Assert (@($shortcuts | Where-Object { $_[1] -eq 'WorkBookmarkMenu' -and $_[2] -eq '[INSTALLFOLDER]WorkBookmark.exe' }).Count -eq 1) 'Start Menu shortcut launches installed application'
-    Assert (@($shortcuts | Where-Object { $_[1] -eq 'StartupFolder' -and $_[2] -eq '[INSTALLFOLDER]WorkBookmark.exe' -and $_[3] -eq 'WorkBookmark per-user startup shortcut v1' }).Count -eq 1) 'Logon shortcut is recognized by application settings'
+    Assert (@($shortcuts | Where-Object { $_[1] -eq 'StartupFolder' }).Count -eq 0) 'MSI standard shortcut actions cannot overwrite or remove a user-owned login link'
     Assert ($properties.ARPPRODUCTICON -eq 'WorkBookmarkIcon' -and @($shortcuts | Where-Object { $_[4] -ne 'WorkBookmarkIcon' }).Count -eq 0) 'Windows Apps and every application shortcut use the branded product icon'
     $productIcon = ReadStreamHash 'Icon' 'WorkBookmarkIcon'
     Assert ($productIcon.Hash -eq (Get-FileHash -LiteralPath (Join-Path $publishPath 'WorkBookmark.exe') -Algorithm SHA256).Hash) 'Packaged product icon resource matches the published application executable'
     $removals = ReadRows 'SELECT `FileName`, `DirProperty`, `InstallMode` FROM `RemoveFile`'
-    Assert (@($removals | Where-Object { ($_[0] -split '\|')[-1] -eq 'WorkBookmark.lnk' -and $_[1] -eq 'StartupFolder' -and $_[2] -eq '2' }).Count -eq 1) 'Uninstall removes startup shortcut even when recreated by application'
+    Assert (@($removals | Where-Object { $_[1] -eq 'StartupFolder' }).Count -eq 0) 'Uninstall has no name-only startup file removal'
     Assert (@($removals | Where-Object { $_[0] -match '[*?]' -or $_[1] -eq 'LocalAppDataFolder' }).Count -eq 0) 'Uninstall has no wildcard or user-data cleanup'
     $files = ReadRows 'SELECT `File`, `FileName`, `FileSize` FROM `File`'
     $published = @(Get-ChildItem -LiteralPath $publishPath -Recurse -Force -File)
@@ -140,6 +138,36 @@ try {
     Assert (@($actions | Where-Object { $_[0] -eq 'LaunchWorkBookmarkAfterInstall' }).Count -eq 0 -and @($uiActions | Where-Object { $_[0] -eq 'LaunchWorkBookmarkAfterInstall' }).Count -eq 0) 'Silent, basic UI, repair, and uninstall sequences never launch the application'
     $customActions = ReadRows 'SELECT `Action`, `Type`, `Source`, `Target` FROM `CustomAction`'
     $launchAction = @($customActions | Where-Object { $_[0] -eq 'LaunchWorkBookmarkAfterInstall' })
+    $helper = ReadStreamHash 'Binary' 'StartupShortcutHelper'
+    Assert ($helper.Length -gt 0) 'Shortcut ownership helper is embedded and available without installed application files'
+    $guard = @($actions | Where-Object { $_[0] -eq 'GuardLegacyStartupShortcut' })
+    $guardExe = @($customActions | Where-Object { $_[0] -eq 'GuardLegacyStartupShortcut' })
+    $legacyProducts = @($upgradeRows | Where-Object { $_[6] -eq 'LEGACY_STARTUP_MSI' })
+    Assert ($legacyProducts.Count -eq 1 -and $legacyProducts[0][0] -eq $properties.UpgradeCode -and
+        $legacyProducts[0][2] -eq '0.2.22' -and (([int]$legacyProducts[0][4] -band 514) -eq 514)
+    ) 'Legacy detection includes releases through 0.2.22 and never removes a product itself'
+    Assert ($guard.Count -eq 1 -and [int]$guard[0][2] -lt [int]$stop[0][2] -and
+        $guard[0][1] -eq 'NOT Installed AND WIX_UPGRADE_DETECTED AND LEGACY_STARTUP_MSI' -and
+        $guardExe.Count -eq 1 -and [int]$guardExe[0][1] -eq 2 -and $guardExe[0][2] -eq 'StartupShortcutHelper' -and
+        $guardExe[0][3] -eq 'guard "[INSTALLFOLDER]WorkBookmark.exe" [UILevel]'
+    ) 'Legacy conflict check can stop the upgrade before the old MSI runs'
+    $disableAction = @($customActions | Where-Object { [int]$_[1] -eq 51 -and $_[2] -eq 'WorkBookmarkStartupOperation' -and $_[3] -eq 'disable' })
+    $disableSequence = @($actions | Where-Object { $_[0] -eq $disableAction[0][0] })
+    Assert ($properties.WorkBookmarkStartupOperation -eq 'enable' -and $disableAction.Count -eq 1 -and
+        $disableSequence.Count -eq 1 -and $disableSequence[0][1] -eq 'REMOVE ~= "ALL" OR STARTUP_PREFERENCE = "#0"' -and
+        [int]$disableSequence[0][2] -gt [int]$validate[0][2]
+    ) 'Default install enables startup, persisted opt-out and final uninstall select owned-only removal'
+    $finalize = @($actions | Where-Object { $_[0] -eq 'InstallFinalize' })
+    foreach ($scenario in @(@('ApplyStartupShortcut', 1538, 'NOT RollbackDisabled'), @('ApplyStartupShortcutWithoutRollback', 1026, 'RollbackDisabled'))) {
+        $operation = @($customActions | Where-Object { $_[0] -eq $scenario[0] })
+        $sequence = @($actions | Where-Object { $_[0] -eq $scenario[0] })
+        Assert ($operation.Count -eq 1 -and [int]$operation[0][1] -eq $scenario[1] -and
+            $operation[0][2] -eq 'StartupShortcutHelper' -and
+            $operation[0][3] -eq '[WorkBookmarkStartupOperation] "[INSTALLFOLDER]WorkBookmark.exe" [UILevel]' -and
+            $sequence.Count -eq 1 -and $sequence[0][1] -eq ('ACTION = "INSTALL" AND NOT UPGRADINGPRODUCTCODE AND ' + $scenario[2]) -and
+            [int]$sequence[0][2] -gt [int]$disableSequence[0][2] -and [int]$sequence[0][2] -lt [int]$finalize[0][2]
+        ) ("Per-user shortcut ownership operation handles the rollback policy: " + $scenario[0])
+    }
     Assert ($launchAction.Count -eq 1 -and $launchAction[0][2] -eq 'Wix4UtilCA_X64' -and $launchAction[0][3] -eq 'WixUnelevatedShellExec' -and ([int]$launchAction[0][1] -band 3072) -eq 0 -and $properties.WixUnelevatedShellExecTarget -eq '[#WorkBookmarkExecutable]') 'Finish launches the installed executable through the unelevated user shell'
 
     # OpenPackage option 1 creates a restricted, machine-state-independent session. No install actions run.

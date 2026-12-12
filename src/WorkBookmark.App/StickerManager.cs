@@ -24,6 +24,9 @@ internal sealed partial class StickerManager : IDisposable
     private bool _refreshingHierarchy;
 
     internal event Action<Bookmark>? ResumeRequested, NoteRequested, DeleteRequested, RelinkRequested;
+    internal event Action<Bookmark>? ReminderRequested;
+    internal Func<Guid, string?>? ReminderSummary { get; set; }
+    internal Func<Guid, string?>? ReminderHint { get; set; }
     internal event Action<Bookmark, Guid?>? ParentChangeRequested;
     internal event Action<Bookmark, BookmarkColor>? ColorChangeRequested;
     internal event Action<Bookmark, BookmarkSortMode>? SortChildrenRequested;
@@ -33,6 +36,20 @@ internal sealed partial class StickerManager : IDisposable
     internal IReadOnlyCollection<StickerForm> Forms => _forms.Values;
     internal bool SnapEnabled { get; set; } = true;
     internal int HideVersion { get; private set; }
+
+    internal void RefreshReminderHints(Guid? id = null)
+    {
+        if (_disposed) return;
+        if (id is Guid key)
+        {
+            if (_forms.TryGetValue(key, out var form)) RefreshReminderHint(form);
+            return;
+        }
+        foreach (var form in _forms.Values) RefreshReminderHint(form);
+    }
+
+    private void RefreshReminderHint(StickerForm form) =>
+        form.SetReminderHint(form.Bookmark.IsFolder ? null : ReminderHint?.Invoke(form.Bookmark.Id));
 
     internal StickerManager(Func<Task<(IReadOnlyList<Bookmark> Items, IReadOnlyList<StickerLayout> Layouts)>> load,
         Action<IReadOnlyList<StickerLayout>> save, Action<string> notify)
@@ -195,6 +212,7 @@ internal sealed partial class StickerManager : IDisposable
         {
             bool parentChanged = existing.Bookmark.ParentId != item.ParentId;
             existing.UpdateBookmark(item);
+            RefreshReminderHint(existing);
             if (!_refreshingHierarchy)
             {
                 UpdateHierarchy();
@@ -221,6 +239,9 @@ internal sealed partial class StickerManager : IDisposable
         form.CreateFolderRequested += parentId => CreateFolderRequested?.Invoke(parentId);
         form.ResumeRequested += value => ResumeRequested?.Invoke(value);
         form.NoteRequested += value => NoteRequested?.Invoke(value);
+        form.ReminderSummary = id => ReminderSummary?.Invoke(id);
+        form.ReminderRequested += value => ReminderRequested?.Invoke(value);
+        RefreshReminderHint(form);
         form.DeleteRequested += value => DeleteRequested?.Invoke(value);
         form.RelinkRequested += value => RelinkRequested?.Invoke(value);
         form.ShowListRequested += () => ShowListRequested?.Invoke();
@@ -430,7 +451,10 @@ internal sealed partial class StickerManager : IDisposable
     {
         if (_disposed || _applying || form.IsDisposed || form.IsTreeEmbedded || RootId(form.Bookmark.Id) != form.Bookmark.Id) return;
         var layout = CaptureLayout(form);
-        if (_layouts.TryGetValue(layout.BookmarkId, out var old) && old == layout) return;
+        // Restoring an older, taller sticker displays a fixed-height root. Neither
+        // showing it nor shutting down is a resize of the stored layout.
+        if (_layouts.TryGetValue(layout.BookmarkId, out var old) &&
+            (old == layout || (form.Height == form.MinimumSize.Height && (old with { Height = layout.Height }) == layout))) return;
         _layouts[layout.BookmarkId] = layout; _pending[layout.BookmarkId] = layout;
         _unsaved.Add(layout.BookmarkId);
         if (automatic) _automaticLayouts.Add(layout.BookmarkId); else _automaticLayouts.Remove(layout.BookmarkId);

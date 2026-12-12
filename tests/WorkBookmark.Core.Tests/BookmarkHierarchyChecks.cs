@@ -174,8 +174,8 @@ internal static class BookmarkHierarchyChecks
                 "Hierarchy migration preserves active and deleted records and their complete sticker geometry, with unknown placement parents starting null.");
             using (var db = Open(database))
             {
-                Check(Scalar(db, "PRAGMA user_version") == 9 && Scalar(db, "SELECT count(*) FROM pragma_foreign_key_list('bookmarks') WHERE \"from\"='parent_id' AND \"table\"='bookmarks'") == 1,
-                    "Schema 9 parent links reference existing bookmark identities.");
+                Check(Scalar(db, "PRAGMA user_version") == 10 && Scalar(db, "SELECT count(*) FROM pragma_foreign_key_list('bookmarks') WHERE \"from\"='parent_id' AND \"table\"='bookmarks'") == 1,
+                    "Migrated parent links reference existing bookmark identities.");
                 Execute(db, "PRAGMA foreign_keys=ON");
                 foreach (var sql in new[] { "UPDATE bookmarks SET parent_id='missing'", "UPDATE bookmarks SET parent_id=id" })
                 {

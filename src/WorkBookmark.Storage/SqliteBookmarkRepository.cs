@@ -12,7 +12,7 @@ public sealed partial class SqliteBookmarkRepository : IBookmarkRepository
     private readonly Action<string>? _beforeCommit;
     private readonly Func<DateTimeOffset> _utcNow;
     private bool _disposed;
-    private const int SchemaVersion = 9;
+    private const int SchemaVersion = 10;
     private const string LegacyColumns = "id,kind,path,normalized_path,sheet_name,cell_address,display_name,note,created_at_utc,captured_at_utc,capture_sequence,note_updated_at_utc,had_unsaved_changes,last_resume_at_utc,last_resume_result,deleted_at_utc";
 
     private const string VersionTwoColumns = LegacyColumns + ",word_start,slide_id,slide_number,pdf_page,page_title";
@@ -22,6 +22,8 @@ public sealed partial class SqliteBookmarkRepository : IBookmarkRepository
     private const string VersionSevenColumns = VersionSixColumns + ",color";
     private const string VersionEightColumns = VersionSevenColumns + ",folder_expanded";
     private const string Columns = VersionEightColumns + ",sibling_order";
+    // Keep the materializer's field positions without reading the snapshot body from SQLite.
+    private static readonly string SummaryColumns = Columns.Replace("text_content,", "NULL AS text_content,", StringComparison.Ordinal);
     private const string VersionFiveStickerColumns = "bookmark_id,monitor_device,left_offset,top_offset,width,height,is_collapsed,always_on_top";
     private const string StickerColumns = VersionFiveStickerColumns + ",parent_id";
 
@@ -33,14 +35,40 @@ public sealed partial class SqliteBookmarkRepository : IBookmarkRepository
         if (fullPath.StartsWith(@"\\", StringComparison.Ordinal)) throw new BookmarkException(ResultCode.PersistenceFailed);
         _beforeCommit = beforeCommit;
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
-        _connectionString = new SqliteConnectionStringBuilder { DataSource = fullPath, Mode = SqliteOpenMode.ReadWriteCreate, Pooling = false, DefaultTimeout = 3 }.ToString();
-        bool existed = File.Exists(fullPath);
+        _connectionString = ConnectionString(fullPath);
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+            string directory = Path.GetDirectoryName(fullPath)!;
+            Directory.CreateDirectory(directory);
+            if (!File.Exists(fullPath) && TryCreateDatabase(directory, fullPath)) return;
             // An existing empty/truncated file is evidence to preserve, not a new database.
-            if (existed && new FileInfo(fullPath).Length == 0) throw new BookmarkException(ResultCode.PersistenceFailed);
-            using var db = Open();
+            if (new FileInfo(fullPath).Length == 0) throw new BookmarkException(ResultCode.PersistenceFailed);
+            InitializeDatabase(_connectionString, fullPath);
+        }
+        catch (BookmarkException) { throw; }
+        catch { throw new BookmarkException(ResultCode.PersistenceFailed); }
+    }
+
+    private bool TryCreateDatabase(string directory, string destination)
+    {
+        // SQLite can leave a zero-byte file after a failed first transaction. Only
+        // publish a fully committed, closed database, on the same volume as its destination.
+        string staging = Path.Combine(directory, ".workbookmark-" + Guid.NewGuid().ToString("N") + ".tmp");
+        using (new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        try
+        {
+            InitializeDatabase(ConnectionString(staging), existingPath: null);
+            try { File.Move(staging, destination); }
+            catch (IOException) when (File.Exists(destination)) { return false; }
+            return true;
+        }
+        finally { File.Delete(staging); }
+    }
+
+    private void InitializeDatabase(string connectionString, string? existingPath)
+    {
+        using (var db = Open(connectionString))
+        {
             using (var check = Command(db, null, "PRAGMA quick_check"))
             {
                 if (!string.Equals(check.ExecuteScalar()?.ToString(), "ok", StringComparison.Ordinal)) throw new BookmarkException(ResultCode.PersistenceFailed);
@@ -50,11 +78,13 @@ public sealed partial class SqliteBookmarkRepository : IBookmarkRepository
             if (version > SchemaVersion || version < 0) throw new BookmarkException(ResultCode.PersistenceFailed);
             if (version == SchemaVersion)
             {
-                foreach (string sql in new[] { "SELECT " + Columns + " FROM bookmarks LIMIT 0", "SELECT " + StickerColumns + " FROM sticker_layouts LIMIT 0" })
+                foreach (string sql in new[] { "SELECT " + Columns + " FROM bookmarks LIMIT 0", "SELECT " + StickerColumns + " FROM sticker_layouts LIMIT 0", ReminderSelect + " LIMIT 0" })
                 {
                     using var verify = Command(db, null, sql);
                     using var reader = verify.ExecuteReader();
                 }
+                using var cleanup = Command(db, null, "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='remove_deleted_reminder' AND tbl_name='bookmarks'");
+                if (cleanup.ExecuteScalar() is null) throw new BookmarkException(ResultCode.PersistenceFailed);
                 return;
             }
             if (version == 0)
@@ -65,7 +95,13 @@ public sealed partial class SqliteBookmarkRepository : IBookmarkRepository
             }
             else
             {
-                using var verify = Command(db, null, "SELECT " + (version == 1 ? LegacyColumns : version == 2 ? VersionTwoColumns : version == 3 ? VersionThreeColumns : version < 6 ? VersionFourColumns : version == 6 ? VersionSixColumns : version == 7 ? VersionSevenColumns : VersionEightColumns) + " FROM bookmarks LIMIT 0");
+                string columns = version switch
+                {
+                    1 => LegacyColumns, 2 => VersionTwoColumns, 3 => VersionThreeColumns,
+                    4 or 5 => VersionFourColumns, 6 => VersionSixColumns, 7 => VersionSevenColumns,
+                    8 => VersionEightColumns, _ => Columns
+                };
+                using var verify = Command(db, null, "SELECT " + columns + " FROM bookmarks LIMIT 0");
                 using var reader = verify.ExecuteReader();
             }
             if (version >= 5)
@@ -73,9 +109,9 @@ public sealed partial class SqliteBookmarkRepository : IBookmarkRepository
                 using var verify = Command(db, null, "SELECT " + (version == 5 ? VersionFiveStickerColumns : StickerColumns) + " FROM sticker_layouts LIMIT 0");
                 using var reader = verify.ExecuteReader();
             }
-            if (existed)
+            if (existingPath is not null)
             {
-                string backupPath = fullPath + ".pre-migration-" + DateTimeOffset.UtcNow.ToString("yyyyMMddTHHmmssfffffff", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N") + ".bak";
+                string backupPath = existingPath + ".pre-migration-" + DateTimeOffset.UtcNow.ToString("yyyyMMddTHHmmssfffffff", CultureInfo.InvariantCulture) + "-" + Guid.NewGuid().ToString("N") + ".bak";
                 using var backup = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = backupPath, Pooling = false }.ToString());
                 backup.Open();
                 db.BackupDatabase(backup);
@@ -110,17 +146,16 @@ public sealed partial class SqliteBookmarkRepository : IBookmarkRepository
             if (version < 7)
                 using (var createColor = Command(db, tx, "ALTER TABLE bookmarks ADD COLUMN color INTEGER NOT NULL DEFAULT 0 CHECK(color BETWEEN 0 AND 6);")) createColor.ExecuteNonQuery();
             if (version < 8) MigrateFolders(db, tx);
-            MigrateSiblingOrder(db, tx);
+            if (version < 9) MigrateSiblingOrder(db, tx);
+            using (var reminders = Command(db, tx, ReminderSchemaSql)) reminders.ExecuteNonQuery();
             using (var foreignKeys = Command(db, tx, "PRAGMA foreign_key_check"))
             using (var reader = foreignKeys.ExecuteReader())
                 if (reader.Read()) throw new BookmarkException(ResultCode.PersistenceFailed);
-            using (var setVersion = Command(db, tx, "PRAGMA user_version=9;")) setVersion.ExecuteNonQuery();
+            using (var setVersion = Command(db, tx, $"PRAGMA user_version={SchemaVersion};")) setVersion.ExecuteNonQuery();
             _beforeCommit?.Invoke("migration");
             tx.Commit();
             using (var finish = Command(db, null, "PRAGMA foreign_keys=ON; PRAGMA legacy_alter_table=OFF;")) finish.ExecuteNonQuery();
         }
-        catch (BookmarkException) { throw; }
-        catch { throw new BookmarkException(ResultCode.PersistenceFailed); }
     }
 
     private const string SchemaSql = @"
@@ -307,12 +342,19 @@ VALUES($id,$kind,$path,$normalized,$sheet,$cell,$display,'',$now,$now,$sequence,
 
     public Bookmark? Get(Guid id) => Read(db => FindId(db, null, id));
 
-    public IReadOnlyList<Bookmark> ListActive() => Read(db =>
+    public Bookmark? GetSummary(Guid id) => Read(db => FindId(db, null, id, includeSnapshotContent: false));
+
+    public IReadOnlyList<Bookmark> ListActive() => ReadActive(includeSnapshotContent: true);
+
+    public IReadOnlyList<Bookmark> ListActiveSummaries() => ReadActive(includeSnapshotContent: false);
+
+    private IReadOnlyList<Bookmark> ReadActive(bool includeSnapshotContent) => Read(db =>
     {
-        using var command = Command(db, null, "SELECT " + Columns + " FROM bookmarks WHERE deleted_at_utc IS NULL ORDER BY capture_sequence DESC");
+        string columns = includeSnapshotContent ? Columns : SummaryColumns;
+        using var command = Command(db, null, "SELECT " + columns + " FROM bookmarks WHERE deleted_at_utc IS NULL ORDER BY capture_sequence DESC");
         using var reader = command.ExecuteReader();
         var results = new List<Bookmark>();
-        while (reader.Read()) results.Add(Materialize(reader));
+        while (reader.Read()) results.Add(Materialize(reader, includeSnapshotContent));
         return results;
     });
 
@@ -559,9 +601,12 @@ SELECT $folder,monitor_device,left_offset,top_offset,width,height,is_collapsed,a
 
     public void Dispose() { lock (_gate) _disposed = true; }
 
-    private SqliteConnection Open()
+    private static string ConnectionString(string path) => new SqliteConnectionStringBuilder
+        { DataSource = path, Mode = SqliteOpenMode.ReadWrite, Pooling = false, DefaultTimeout = 3 }.ToString();
+
+    private static SqliteConnection Open(string connectionString)
     {
-        var db = new SqliteConnection(_connectionString);
+        var db = new SqliteConnection(connectionString);
         try
         {
             db.Open();
@@ -577,7 +622,7 @@ SELECT $folder,monitor_device,left_offset,top_offset,width,height,is_collapsed,a
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            try { using var db = Open(); return read(db); }
+            try { using var db = Open(_connectionString); return read(db); }
             catch (BookmarkException) { throw; }
             catch { throw new BookmarkException(ResultCode.PersistenceFailed); }
         }
@@ -616,11 +661,12 @@ SELECT $folder,monitor_device,left_offset,top_offset,width,height,is_collapsed,a
         return count;
     }
 
-    private static Bookmark? FindId(SqliteConnection db, SqliteTransaction? tx, Guid id)
+    private static Bookmark? FindId(SqliteConnection db, SqliteTransaction? tx, Guid id, bool includeSnapshotContent = true)
     {
-        using var command = Command(db, tx, "SELECT " + Columns + " FROM bookmarks WHERE id=$id", ("$id", id.ToString()));
+        string columns = includeSnapshotContent ? Columns : SummaryColumns;
+        using var command = Command(db, tx, "SELECT " + columns + " FROM bookmarks WHERE id=$id", ("$id", id.ToString()));
         using var reader = command.ExecuteReader();
-        return reader.Read() ? Materialize(reader) : null;
+        return reader.Read() ? Materialize(reader, includeSnapshotContent) : null;
     }
 
     private static Bookmark? FindTarget(SqliteConnection db, SqliteTransaction tx, CapturedTarget target, string normalized)
@@ -631,13 +677,14 @@ SELECT $folder,monitor_device,left_offset,top_offset,width,height,is_collapsed,a
         return reader.Read() ? Materialize(reader) : null;
     }
 
-    private static Bookmark Materialize(SqliteDataReader row)
+    private static Bookmark Materialize(SqliteDataReader row, bool includeSnapshotContent = true)
     {
+        var target = new CapturedTarget((TargetKind)row.GetInt32(1), row.GetString(2), StringOrNull(row, 4), StringOrNull(row, 5), row.IsDBNull(12) ? null : row.GetBoolean(12),
+            row.IsDBNull(16) ? null : row.GetInt32(16), row.IsDBNull(17) ? null : row.GetInt32(17), row.IsDBNull(18) ? null : row.GetInt32(18), row.IsDBNull(19) ? null : row.GetInt32(19), StringOrNull(row, 20), row.IsDBNull(21) ? null : row.GetInt32(21),
+            StringOrNull(row, 22), row.IsDBNull(23) ? null : row.GetInt32(23), StringOrNull(row, 24));
         var bookmark = new Bookmark(
         Guid.Parse(row.GetString(0)),
-        ValidatedTarget(new CapturedTarget((TargetKind)row.GetInt32(1), row.GetString(2), StringOrNull(row, 4), StringOrNull(row, 5), row.IsDBNull(12) ? null : row.GetBoolean(12),
-            row.IsDBNull(16) ? null : row.GetInt32(16), row.IsDBNull(17) ? null : row.GetInt32(17), row.IsDBNull(18) ? null : row.GetInt32(18), row.IsDBNull(19) ? null : row.GetInt32(19), StringOrNull(row, 20), row.IsDBNull(21) ? null : row.GetInt32(21),
-            StringOrNull(row, 22), row.IsDBNull(23) ? null : row.GetInt32(23), StringOrNull(row, 24))),
+        includeSnapshotContent ? ValidatedTarget(target) : target,
         row.GetString(3), row.GetString(6), row.GetString(7), DateTimeOffset.Parse(row.GetString(8), CultureInfo.InvariantCulture),
         DateTimeOffset.Parse(row.GetString(9), CultureInfo.InvariantCulture), row.GetInt64(10), DateOrNull(row, 11), DateOrNull(row, 13),
         row.IsDBNull(14) ? null : (ResultCode)row.GetInt32(14), DateOrNull(row, 15), row.IsDBNull(25) ? null : Guid.Parse(row.GetString(25)), ValidatedColor(row.GetInt32(26)), row.GetBoolean(27),

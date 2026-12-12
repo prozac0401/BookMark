@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using UglyToad.PdfPig.Writer;
 using WorkBookmark.Core;
 using WorkBookmark.Windows;
 
@@ -35,6 +36,34 @@ internal static class PdfAdapterChecks
         Assert(PdfAdapter.OpenCommand(path).EndsWith(",0,0,0)]", StringComparison.Ordinal), "open does not force refresh or deliberately create another window");
         Assert(PdfAdapter.PageCommand(path, 4) == "[GotoPage(\"" + path + "\",4)]", "native DDE preserves Unicode path without command-line escaping");
         Assert(Refused(() => PdfAdapter.PageCommand("C:\\a\")]CmdClose]\\b.pdf", 1)), "command-injection quote in a pathname refused");
+
+        var fixtureDirectory = Directory.CreateTempSubdirectory("WorkBookmark-pdf-");
+        try
+        {
+            string replacement = Path.Combine(fixtureDirectory.FullName, "옮긴 PDF (두 쪽).pdf");
+            using var writer = new PdfDocumentBuilder();
+            writer.AddPage(100, 100);
+            writer.AddPage(100, 100);
+            File.WriteAllBytes(replacement, writer.Build());
+            WorkerResponse Validate(string file, int page) => WindowsAdapter.Execute(new WorkerRequest(
+                1, Guid.NewGuid(), Operation.ValidateRelink, DateTimeOffset.UtcNow.AddSeconds(15),
+                Target: new CapturedTarget(TargetKind.PdfPage, file, PdfPage: page)));
+            var valid = Validate(replacement, 2);
+            Assert(valid.Code == ResultCode.Validated && valid.Target?.PdfPage == 2 && !valid.ExternalActionStarted,
+                "closed replacement PDF validates its last physical page without launching a viewer");
+            var tooShort = Validate(replacement, 3);
+            Assert(tooShort.Code != ResultCode.Validated && !tooShort.ExternalActionStarted,
+                "closed replacement PDF cannot validate a saved page beyond its page count");
+            File.WriteAllText(replacement, "This is not a PDF.");
+            var invalid = Validate(replacement, 1);
+            Assert(invalid.Code != ResultCode.Validated && !invalid.ExternalActionStarted,
+                "a non-PDF with a PDF extension cannot validate a saved page");
+            File.Delete(replacement);
+            var missing = Validate(replacement, 1);
+            Assert(missing.Code != ResultCode.Validated && !missing.ExternalActionStarted,
+                "a missing replacement PDF cannot validate a saved page");
+        }
+        finally { fixtureDirectory.Delete(recursive: true); }
 
         // Real Windows DDEML against two private synthetic message windows; no viewer/user file needed.
         using var watchdog = new System.Threading.Timer(_ => { Console.Error.WriteLine("FAIL: native PDF checks exceeded the 8-second safety deadline."); Environment.Exit(1); }, null, 8000, Timeout.Infinite);

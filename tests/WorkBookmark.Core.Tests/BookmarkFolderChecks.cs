@@ -225,7 +225,7 @@ internal static class BookmarkFolderChecks
                 "Migrated wrappers inherit their original parent's exact saved anchor without altering any original layout.");
             using (var db = Open(database))
             {
-                Check(Scalar(db, "PRAGMA user_version") == 9 && Scalar(db, "SELECT count(*) FROM pragma_foreign_key_check") == 0
+                Check(Scalar(db, "PRAGMA user_version") == 10 && Scalar(db, "SELECT count(*) FROM pragma_foreign_key_check") == 0
                     && Scalar(db, "SELECT count(*) FROM attachment") == expected.Length && Scalar(db, "SELECT count(*) FROM sqlite_master WHERE name IN ('preserve_trigger','preserve_custom_index')") == 2,
                     "Migration preserves custom indexes/triggers and foreign-key dependents without cascade deletion or dangling references.");
             }

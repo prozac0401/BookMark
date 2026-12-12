@@ -24,6 +24,7 @@ internal static class NotepadSnapshotChecks
             Run("N-S09 Schema 3 migration failure rolls back all fields and can be retried", () => Migration(true));
             Run("N-S10 SQLite snapshot constraints and read validation reject corrupted content", StorageConstraints);
             Run("N-S11 Full-size request/response frames round-trip and over-limit frames fail", () => Frames().GetAwaiter().GetResult());
+            Run("N-S12 Active summaries omit bodies and preserve ordering, hierarchy and display metadata", ActiveSummaries);
         }
         finally { Directory.Delete(root, recursive: true); }
         Console.WriteLine($"SNAPSHOT RESULT: {passed} passed; {failed} failed. Isolated Core/SQLite/protocol checks; editor acceptance remains separate.");
@@ -126,7 +127,7 @@ internal static class NotepadSnapshotChecks
             foreach (var item in expected) Check(repo.Get(item.Id) == item with { SiblingOrder = -item.CaptureSequence }, "Successful retry preserves old rows.");
             Check(repo.UpsertCapture(Snapshot()).Bookmark.CaptureSequence == 24, "Version 8 preserves version 3 capture sequence.");
             using var db = Open(database);
-            Check(Scalar(db, "PRAGMA user_version") == 9 && Scalar(db, "SELECT count(*) FROM pragma_table_info('bookmarks') WHERE name IN ('text_content','text_selection_end','snapshot_title')") == 3,
+            Check(Scalar(db, "PRAGMA user_version") == 10 && Scalar(db, "SELECT count(*) FROM pragma_table_info('bookmarks') WHERE name IN ('text_content','text_selection_end','snapshot_title')") == 3,
                 "Schema version 5 exposes each snapshot field once.");
         }
 
@@ -146,7 +147,37 @@ internal static class NotepadSnapshotChecks
             }
             Check(repo.Get(first.Id)!.Target == first.Target, "Rejected direct writes preserve content.");
             Execute(db, "UPDATE bookmarks SET text_content='tampered'");
+            Check(repo.ListActiveSummaries().Single().Id == first.Id, "Listing metadata is independent of snapshot content validation.");
+            Check(repo.GetSummary(first.Id) == first with { Target = first.Target with { TextContent = null } },
+                "Fetching one title for a reminder does not read or validate the snapshot body.");
             Fails(() => repo.Get(first.Id), ResultCode.PersistenceFailed);
+            Fails(() => repo.ListActive(), ResultCode.PersistenceFailed);
+            Execute(db, "PRAGMA ignore_check_constraints=ON; UPDATE bookmarks SET text_content=NULL");
+            Check(repo.ListActiveSummaries().Single().Target.TextContent is null, "A missing body does not prevent reading display metadata.");
+            Fails(() => repo.Get(first.Id), ResultCode.PersistenceFailed);
+            Fails(() => repo.ListActive(), ResultCode.PersistenceFailed);
+        }
+
+        void ActiveSummaries()
+        {
+            using var repo = new SqliteBookmarkRepository(Db());
+            var folder = repo.CreateFolder("읽을 문서");
+            var snapshot = NotepadSnapshotPolicy.Create("검토", "첫 단락\n선택한 글", 5, 8, true);
+            var id = repo.UpsertCapture(snapshot).Bookmark.Id;
+            repo.SetParent(id, folder.Id);
+            repo.SetColor(id, BookmarkColor.Blue);
+            repo.UpdateNote(id, "내일 계속");
+            repo.RecordResume(id, ResultCode.PositionRestored);
+            repo.UpsertCapture(new CapturedTarget(TargetKind.WebPage, "https://example.invalid/page", PageTitle: "Page"));
+            var deleted = repo.UpsertCapture(Snapshot()).Bookmark;
+            repo.SoftDelete(deleted.Id);
+
+            var full = repo.ListActive();
+            var expected = full.Select(row => row.Id == id ? row with { Target = row.Target with { TextContent = null } } : row);
+            Check(full.Count == 3 && repo.ListActiveSummaries().SequenceEqual(expected),
+                "Every active row, including folders, preserves its fields and capture order except for the snapshot body.");
+            Check(full.Single(row => row.Id == id).Target == snapshot && repo.Get(id)!.Target == snapshot,
+                "Full reads restore the original body and selection.");
         }
     }
 

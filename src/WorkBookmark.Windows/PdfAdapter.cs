@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
 using Microsoft.Win32;
+using UglyToad.PdfPig;
+using UglyToad.PdfPig.Exceptions;
 using WorkBookmark.Core;
 
 namespace WorkBookmark.Windows;
@@ -35,9 +37,25 @@ internal static class PdfAdapter
     {
         PathPolicy.Validate(target);
         if (target.Kind != TargetKind.PdfPage || target.PdfPage is not > 0) throw new BookmarkException(ResultCode.UnsupportedTarget);
+        var path = PathPolicy.Normalize(target.Path);
+        if (validateOnly)
+        {
+            context.Check();
+            try
+            {
+                using var stream = File.OpenRead(path);
+                using var document = PdfDocument.Open(stream, new ParsingOptions { UseLenientParsing = false });
+                context.Check();
+                if (target.PdfPage > document.NumberOfPages) throw new BookmarkException(ResultCode.TargetUnavailable);
+                return context.Response(ResultCode.Validated, target);
+            }
+            catch (PdfDocumentEncryptedException)
+            {
+                // An already-unlocked, active Sumatra tab can still confirm this document's page count.
+            }
+        }
         using var guard = new ResumeGuard(context.Request.Snapshot,
             context.Request.MonitorInput ? context.Request.RequestId : null);
-        var path = PathPolicy.Normalize(target.Path);
         var opened = false;
         while (true)
         {

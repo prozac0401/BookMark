@@ -8,7 +8,7 @@ internal sealed class RecentForm : Form
 {
     private readonly ImeTextBox _search = new() { PlaceholderText = "이름 · 경로/URL · 시트 · 메모 검색" };
     private readonly Button _newFolder = new() { Text = "새 폴더", AccessibleName = "최상위 책갈피 폴더 만들기" };
-    private readonly SelectionListBox _items = new() { DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 92, IntegralHeight = false, BorderStyle = BorderStyle.None };
+    private readonly SelectionListBox _items = new() { DisplayMember = nameof(Bookmark.DisplayName), DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 92, IntegralHeight = false, BorderStyle = BorderStyle.None };
     private readonly Label _status = new() { ForeColor = UiStyle.Muted };
     private readonly LinkLabel _cancel = new() { Text = "요청 중단", AutoSize = true, Visible = false };
     private readonly ContextMenuStrip _menu = new();
@@ -16,7 +16,9 @@ internal sealed class RecentForm : Form
     private readonly ToolStripMenuItem _folderToggleMenu;
     private readonly ToolStripMenuItem _createFolderMenu;
     private readonly ToolStripMenuItem _renameFolderMenu;
-    private readonly ToolTip _tooltip = new();
+    private readonly ToolTip _tooltip = new() { ShowAlways = true };
+    private string _selectionTip = "";
+    private Guid? _bellUnderPointer;
     private readonly System.Windows.Forms.Timer _searchTimer = new() { Interval = 180 };
     private readonly System.Windows.Forms.Timer _dragScrollTimer = new() { Interval = 300 };
     private readonly Func<string, Task<SearchResults>> _load;
@@ -28,6 +30,9 @@ internal sealed class RecentForm : Form
     private readonly Dictionary<Guid, (long Revision, Bookmark? Value)> _changes = [];
     private long _changeRevision;
     private int _loadVersion;
+    private Task _currentLoad = Task.CompletedTask;
+    private bool _reloadOnSearch = true;
+    private string? _displayedQuery;
     private bool _isDisposing;
     private bool _keepOpen;
     private bool _applicationDeactivated;
@@ -53,6 +58,11 @@ internal sealed class RecentForm : Form
     private const string MultiDragFormat = "WorkBookmark.BookmarkIds";
     public event Action<Bookmark>? ResumeRequested;
     public event Action<Bookmark>? NoteRequested;
+    public event Action<Bookmark>? ReminderRequested;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<Guid, string?>? ReminderSummary { get; set; }
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<Guid, string?>? ReminderHint { get; set; }
     public event Action<Bookmark>? DeleteRequested;
     public event Action<Bookmark>? RelinkRequested;
     public event Action<Bookmark, Guid?>? ParentChangeRequested;
@@ -99,10 +109,14 @@ internal sealed class RecentForm : Form
                 UpdateSelectionStatus();
                 _items.Invalidate();
             }
-            _tooltip.SetToolTip(_items, Selected is { } selected ? selected.IsFolder
+            _selectionTip = Selected is { } selected ? selected.IsFolder
                 ? $"{selected.DisplayName}\n책갈피 폴더 · 클릭하여 열기/닫기\n항목을 끌어 놓으면 이 폴더에 넣습니다."
-                : $"{selected.Target.Path}\n저장: {selected.CapturedAtUtc.ToLocalTime():yyyy.MM.dd HH:mm:ss}\n행 사이: 순서 변경 · 폴더 가운데: 넣기 · 일반 항목 가운데: 묶기" : "");
+                : $"{selected.Target.Path}\n저장: {selected.CapturedAtUtc.ToLocalTime():yyyy.MM.dd HH:mm:ss}\n행 사이: 순서 변경 · 폴더 가운데: 넣기 · 일반 항목 가운데: 묶기" : "";
+            SetListHint(null);
         };
+        _items.Scrolled += () => SetListHint(null);
+        _items.SizeChanged += (_, _) => SetListHint(null);
+        _items.MouseLeave += (_, _) => SetListHint(null);
         _items.MouseDown += ItemsMouseDown;
         _items.MouseMove += ItemsMouseMove;
         _items.MouseUp += ItemsMouseUp;
@@ -115,12 +129,16 @@ internal sealed class RecentForm : Form
         _status.DragLeave += (_, _) => ClearDropTarget();
         _status.DragDrop += RootDragDrop;
         _dragScrollTimer.Tick += (_, _) => ScrollDragItems();
-        VisibleChanged += (_, _) => { if (!_isDisposing && !Visible) ClearDropTarget(); };
+        VisibleChanged += (_, _) => { if (!_isDisposing && !Visible) { SetListHint(null); ClearDropTarget(); } };
         _search.TextChanged += (_, _) => { if (_isDisposing) return; _searchTimer.Stop(); _searchTimer.Start(); };
-        _searchTimer.Tick += async (_, _) => { _searchTimer.Stop(); await ReloadAsync(); };
+        _searchTimer.Tick += (_, _) => ApplySearch();
         _cancel.LinkClicked += (_, _) => CancelRequested?.Invoke();
         _newFolder.Click += (_, _) => CreateFolderRequested?.Invoke(null);
         var note = new ToolStripMenuItem("메모", null, (_, _) => { if (Selected is { } value) NoteRequested?.Invoke(value); });
+        var reminder = new ToolStripMenuItem("업무 알림…", null, (_, _) =>
+        {
+            if (Selected is { IsFolder: false } current) ReminderRequested?.Invoke(current);
+        });
         var copy = new ToolStripMenuItem("전체 경로/URL 복사", null, (_, _) => { if (Selected is { IsFolder: false } value) try { Clipboard.SetText(value.Target.Path); } catch { _status.Text = "클립보드에 복사하지 못했습니다."; } });
         var delete = new ToolStripMenuItem("목록에서 지우기", null, (_, _) => { if (Selected is { } value) DeleteRequested?.Invoke(value); });
         var relink = new ToolStripMenuItem("위치 다시 지정", null, (_, _) => { if (Selected is { IsFolder: false } value) RelinkRequested?.Invoke(value); });
@@ -134,7 +152,7 @@ internal sealed class RecentForm : Form
         var sort = new ToolStripMenuItem("하위 항목 정렬");
         sort.DropDownItems.Add("원본 이름순 정렬", null, (_, _) => { if (Selected is { IsFolder: true } value) SortChildrenRequested?.Invoke(value, BookmarkSortMode.Name); });
         sort.DropDownItems.Add("최근 저장순", null, (_, _) => { if (Selected is { IsFolder: true } value) SortChildrenRequested?.Invoke(value, BookmarkSortMode.Recent); });
-        _menu.Items.AddRange([_folderToggleMenu, _createFolderMenu, _renameFolderMenu, sort, showSticker, note, copy, _colorMenu, detach, new ToolStripSeparator(), delete, relink, undo]);
+        _menu.Items.AddRange([_folderToggleMenu, _createFolderMenu, _renameFolderMenu, sort, showSticker, note, reminder, copy, _colorMenu, detach, new ToolStripSeparator(), delete, relink, undo]);
         _menu.Opening += (_, _) =>
         {
             bool folder = Selected?.IsFolder == true;
@@ -144,6 +162,7 @@ internal sealed class RecentForm : Form
             _folderToggleMenu.Text = Selected?.FolderExpanded == true ? "폴더 닫기" : "폴더 열기";
             _createFolderMenu.Text = folder ? "하위 폴더 만들기" : "새 폴더 만들기";
             note.Visible = Selected is not null && !folder;
+            ReminderEditorForm.UpdateMenu(reminder, Selected, ReminderSummary);
             copy.Visible = Selected is not null && !folder;
             delete.Visible = detach.Visible = _colorMenu.Visible = Selected is not null;
             BookmarkColors.UpdateMenu(_colorMenu, Selected);
@@ -191,6 +210,7 @@ internal sealed class RecentForm : Form
             _search.Text = "";
             _searchTimer.Stop();
             _items.Items.Clear();
+            _displayedQuery = null;
             _selectedIds.Clear();
             if (_isDisposing || IsDisposed) return;
             _status.Text = "기록을 불러오는 중…";
@@ -199,9 +219,12 @@ internal sealed class RecentForm : Form
         }
         else { Activate(); _search.Focus(); }
     }
-    public async Task ReloadAsync(bool preserveSelection = true)
+    public Task ReloadAsync(bool preserveSelection = true) => _currentLoad = LoadSnapshotAsync(preserveSelection);
+
+    private async Task LoadSnapshotAsync(bool preserveSelection)
     {
         if (_isDisposing || IsDisposed) return;
+        _reloadOnSearch = true;
         int version = ++_loadVersion;
         long revision = _changeRevision;
         Guid? selected = preserveSelection ? Selected?.Id : null;
@@ -222,6 +245,7 @@ internal sealed class RecentForm : Form
                 else merged.Remove(change.Key);
             }
             _changes.Clear();
+            _reloadOnSearch = result.HasMore;
             _bookmarks.Clear();
             _bookmarks.AddRange(merged.Values);
             _displaySequence.Clear();
@@ -232,10 +256,25 @@ internal sealed class RecentForm : Form
         }
         catch { if (!_isDisposing && !IsDisposed && version == _loadVersion) _status.Text = "기록을 읽을 수 없습니다. 설정에서 데이터 폴더를 확인해 주세요."; }
     }
+    private void ApplySearch()
+    {
+        _searchTimer.Stop();
+        // An in-flight load projects the latest text when it completes.
+        if (_isDisposing || IsDisposed || !Visible || !_currentLoad.IsCompleted) return;
+        if (_reloadOnSearch) _ = ReloadAsync();
+        else ProjectItems(Selected?.Id);
+    }
+
+    // A committed edit may publish a full record to both the list and the stickers.
+    // Keep the list and its pending changes as lightweight as the initial query.
+    private static Bookmark ForList(Bookmark bookmark) => bookmark.Target.TextContent is null
+        ? bookmark : bookmark with { Target = bookmark.Target with { TextContent = null } };
+
     // Edits replace a row in-place. Captures never reorder a currently visible list.
     public void Replace(Bookmark value)
     {
         if (_isDisposing || IsDisposed) return;
+        value = ForList(value);
         _changes[value.Id] = (++_changeRevision, value);
         int index = _bookmarks.FindIndex(item => item.Id == value.Id);
         bool restoredParent = index < 0 && value.DeletedAtUtc is null && (value.IsFolder || _bookmarks.Any(item => item.ParentId == value.Id));
@@ -245,7 +284,12 @@ internal sealed class RecentForm : Form
             _bookmarks.Add(value);
             _displaySequence[value.Id] = value.CaptureSequence;
         }
-        if (index < 0) return;
+        if (index < 0)
+        {
+            // A new capture joins the list at the next intentional search or reopen.
+            _reloadOnSearch = true;
+            return;
+        }
         if (value.DeletedAtUtc is not null) { Remove(value.Id); return; }
         bool parentChanged = restoredParent || _bookmarks[index].ParentId != value.ParentId;
         _bookmarks[index] = value;
@@ -267,8 +311,9 @@ internal sealed class RecentForm : Form
         if (_isDisposing || IsDisposed) return;
         Guid? selected = Selected?.Id;
         Guid? createdFolder = null;
-        foreach (var value in values)
+        foreach (var item in values)
         {
+            var value = ForList(item);
             _changes[value.Id] = (++_changeRevision, value);
             int index = _bookmarks.FindIndex(item => item.Id == value.Id);
             if (value.DeletedAtUtc is not null)
@@ -311,6 +356,7 @@ internal sealed class RecentForm : Form
     private void ProjectItems(Guid? selected)
     {
         if (_isDisposing || IsDisposed) return;
+        SetListHint(null);
         // Committed data still updates immediately for drop validation. Keep the
         // displayed rows fixed until the pointer is released so an in-flight
         // search or edit cannot move a different target under the drag.
@@ -372,8 +418,21 @@ internal sealed class RecentForm : Form
                 selected = parent;
                 index = Array.FindIndex(projected, row => row.Bookmark.Id == parent);
             }
+            if (searching && query != _displayedQuery && matches > 0 &&
+                (index < 0 || !Matches(projected[index].Bookmark, query)))
+            {
+                // An ancestor may remain visible just for context. Prefer an
+                // actual match within the selection before choosing a new row.
+                index = Array.FindIndex(projected, row => _selectedIds.Contains(row.Bookmark.Id) && Matches(row.Bookmark, query));
+                if (index < 0)
+                {
+                    index = Array.FindIndex(projected, row => Matches(row.Bookmark, query));
+                    _selectedIds.Clear();
+                }
+            }
             _items.SelectedIndex = index >= 0 ? index : (_items.Items.Count > 0 ? 0 : -1);
             if (_selectedIds.Count == 0 && Selected is { } focused) _selectedIds.Add(focused.Id);
+            _displayedQuery = query;
         }
         finally { _selectionUpdating = false; if (!_items.IsDisposed) _items.EndUpdate(); }
         if (_isDisposing || IsDisposed) return;
@@ -390,10 +449,45 @@ internal sealed class RecentForm : Form
         (item.Target.SheetName?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false) ||
         item.Note.Contains(query, StringComparison.OrdinalIgnoreCase);
     private int Scale(int value) => (int)Math.Round(value * _items.DeviceDpi / 96F);
+    private Rectangle TitleBounds(Rectangle row, int depth)
+    {
+        // Keep space for the title, bell and timestamp even for deeply nested rows.
+        int indent = Math.Clamp(Scale(28 + Math.Min(depth, 14) * 20), Scale(28), Math.Max(Scale(28), row.Width - Scale(170)));
+        return new Rectangle(row.Left + indent, row.Top + Scale(8), Math.Max(0, row.Width - indent - Scale(10)), Scale(24));
+    }
+    private Rectangle BellBounds(Rectangle title)
+    {
+        int size = Scale(16);
+        if (title.Width < Scale(150)) return Rectangle.Empty;
+        return new Rectangle(title.Right - Scale(106) - size, title.Top + (title.Height - size) / 2, size, size);
+    }
     private Rectangle ExpanderBounds(int index, int depth)
     {
-        Rectangle row = _items.GetItemRectangle(index);
-        return new Rectangle(row.Left + Scale(4 + Math.Min(depth, 14) * 20), row.Top + Scale(8), Scale(22), Scale(24));
+        var title = TitleBounds(_items.GetItemRectangle(index), depth);
+        return new Rectangle(title.Left - Scale(24), title.Top, Scale(22), title.Height);
+    }
+    internal void RefreshReminderHints(Guid? id = null)
+    {
+        if (_isDisposing || IsDisposed || !Visible || !_items.IsHandleCreated) return;
+        if (id is null) _items.Invalidate();
+        else InvalidateRow(id);
+        if (id is null || id == _bellUnderPointer) SetListHint(_bellUnderPointer);
+    }
+    private void SetListHint(Guid? bell)
+    {
+        if (_isDisposing || IsDisposed) return;
+        _bellUnderPointer = _dragging ? null : bell;
+        string? hint = _bellUnderPointer is Guid id ? ReminderHint?.Invoke(id) : null;
+        string text = _dragging ? "" : hint ?? _selectionTip;
+        if (_tooltip.GetToolTip(_items) != text) _tooltip.SetToolTip(_items, text);
+    }
+    private Guid? BellAt(Point point)
+    {
+        if (ReminderHint is null || !_items.ClientRectangle.Contains(point)) return null;
+        int index = _items.IndexFromPoint(point);
+        if (index < 0 || _items.Items[index] is not Bookmark { IsFolder: false } item) return null;
+        int depth = _rows.TryGetValue(item.Id, out var row) ? row.Depth : 0;
+        return BellBounds(TitleBounds(_items.GetItemRectangle(index), depth)).Contains(point) ? item.Id : null;
     }
     private void ToggleBranch(Bookmark bookmark)
     {
@@ -417,9 +511,25 @@ internal sealed class RecentForm : Form
         if (bookmark.IsFolder) ToggleBranch(bookmark);
         else ResumeRequested?.Invoke(bookmark);
     }
+    private async Task ActivateSearchResultAsync()
+    {
+        if (_dragging || _selectionUpdating) return;
+        string query = _search.Text.Trim();
+        if (_displayedQuery != query || !_currentLoad.IsCompleted)
+        {
+            ApplySearch();
+            int version = _loadVersion;
+            await _currentLoad;
+            // A later edit, reopen, or refresh supersedes this Enter request.
+            if (_isDisposing || IsDisposed || !Visible || _dragging || version != _loadVersion ||
+                _searchTimer.Enabled || _search.IgnoreSubmit || query != _displayedQuery || query != _search.Text.Trim()) return;
+        }
+        if (Selected is { } value) ActivateBookmark(value);
+    }
     private void ItemsMouseDown(object? sender, MouseEventArgs e) => HandleItemsMouseDown(e, ModifierKeys);
     internal void HandleItemsMouseDown(MouseEventArgs e, Keys modifiers)
     {
+        SetListHint(null);
         int index = _items.IndexFromPoint(e.Location);
         if (e.Button == MouseButtons.Right)
         {
@@ -494,12 +604,15 @@ internal sealed class RecentForm : Form
     }
     private void ItemsMouseMove(object? sender, MouseEventArgs e)
     {
+        Guid? bell = !_dragging && e.Button == MouseButtons.None ? BellAt(e.Location) : null;
+        if (bell != _bellUnderPointer) SetListHint(bell);
         if (e.Button != MouseButtons.Left || _dragOrigin is not { } origin || _dragId is not { } id || _dragging) return;
         var threshold = new Rectangle(origin.X - SystemInformation.DragSize.Width / 2, origin.Y - SystemInformation.DragSize.Height / 2,
             SystemInformation.DragSize.Width, SystemInformation.DragSize.Height);
         if (threshold.Contains(e.Location)) return;
         _suppressClick = true;
         _dragging = true;
+        SetListHint(null);
         _keepOpen = true;
         _dropHint = true;
         _status.Text = "폴더 위: 넣기 · 일반 항목 위: 새 폴더 · 빈 곳: 꺼내기";
@@ -509,6 +622,7 @@ internal sealed class RecentForm : Form
     private void FinishDrag()
     {
         _dragging = false;
+        SetListHint(null);
         _keepOpen = false;
         _dragOrigin = null;
         _dragId = null;
@@ -670,12 +784,12 @@ internal sealed class RecentForm : Form
         if (allowed && request!.SourceIds.Count > 1) _status.Text = $"{request.SourceIds.Count}개 함께 이동 · " + _status.Text;
         if (previous != _dropTargetId || previousInsertion != _dropInsertion || previousAfter != _dropAfter)
         {
-            InvalidateDropRow(previous);
-            if (previous != _dropTargetId) InvalidateDropRow(_dropTargetId);
+            InvalidateRow(previous);
+            if (previous != _dropTargetId) InvalidateRow(_dropTargetId);
         }
         return allowed;
     }
-    private void InvalidateDropRow(Guid? id)
+    private void InvalidateRow(Guid? id)
     {
         if (id is null) return;
         for (int index = 0; index < _items.Items.Count; index++)
@@ -737,7 +851,7 @@ internal sealed class RecentForm : Form
         bool restoreStatus = _dropHint;
         _dropHint = false;
         if (restoreStatus) UpdateSelectionStatus();
-        InvalidateDropRow(previous);
+        InvalidateRow(previous);
     }
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
@@ -751,7 +865,7 @@ internal sealed class RecentForm : Form
         if (keyData == Keys.Enter)
         {
             if (_search.IgnoreSubmit) return base.ProcessCmdKey(ref message, keyData);
-            if (Selected is { } value) ActivateBookmark(value);
+            _ = ActivateSearchResultAsync();
             return true;
         }
         if (keyData is Keys.Up or Keys.Down && !_search.IsComposing)
@@ -799,15 +913,14 @@ internal sealed class RecentForm : Form
         }
         _rows.TryGetValue(bookmark.Id, out var row);
         int depth = row?.Depth ?? 0;
-        int indent = Scale(28 + Math.Min(depth, 14) * 20);
-        var top = new Rectangle(e.Bounds.X + indent, e.Bounds.Y + Scale(8), e.Bounds.Width - indent - Scale(10), Scale(24));
+        var top = TitleBounds(e.Bounds, depth);
         if (bookmark.IsFolder || row?.HasChildren == true)
             TextRenderer.DrawText(e.Graphics, _collapsed.Contains(bookmark.Id) && string.IsNullOrWhiteSpace(_search.Text) ? "▸" : "▾",
                 Font, ExpanderBounds(e.Index, depth), UiStyle.Accent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         if (depth > 0)
         {
             using var branch = new Pen(Color.FromArgb(184, 202, 194));
-            int branchX = e.Bounds.Left + indent - Scale(15);
+            int branchX = top.Left - Scale(15);
             e.Graphics.DrawLine(branch, branchX, e.Bounds.Top, branchX, e.Bounds.Top + Scale(20));
             e.Graphics.DrawLine(branch, branchX, e.Bounds.Top + Scale(20), branchX + Scale(7), e.Bounds.Top + Scale(20));
         }
@@ -824,7 +937,11 @@ internal sealed class RecentForm : Form
             e.Graphics.FillRectangle(paper, icon);
             e.Graphics.DrawRectangle(outline, icon);
         }
-        TextRenderer.DrawText(e.Graphics, title, Font, new Rectangle(top.X + titleInset, top.Y, top.Width - titleInset - Scale(106), top.Height), UiStyle.Ink, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        var bell = !bookmark.IsFolder && ReminderHint?.Invoke(bookmark.Id) is not null ? BellBounds(top) : Rectangle.Empty;
+        int titleRight = bell.IsEmpty ? top.Right - Scale(106) : bell.Left - Scale(4);
+        if (!bell.IsEmpty) ReminderBell.Draw(e.Graphics, bell);
+        if (titleRight > top.X + titleInset)
+            TextRenderer.DrawText(e.Graphics, title, Font, new Rectangle(top.X + titleInset, top.Y, titleRight - top.X - titleInset, top.Height), UiStyle.Ink, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         TextRenderer.DrawText(e.Graphics, date, Font, new Rectangle(top.Right - Scale(102), top.Y, Scale(102), top.Height), UiStyle.Muted, TextFormatFlags.Right | TextFormatFlags.NoPrefix);
         string location = bookmark.IsFolder
             ? $"책갈피 폴더 · {_bookmarks.Count(item => item.ParentId == bookmark.Id)}개 항목 · {(bookmark.FolderExpanded ? "열림" : "닫힘")}" : UiStyle.Location(bookmark);
@@ -872,6 +989,7 @@ internal sealed class RecentForm : Form
 
     private sealed class SelectionListBox : ListBox
     {
+        internal event Action? Scrolled;
         internal bool PointerDispatch { get; private set; }
         protected override void WndProc(ref Message message)
         {
@@ -881,6 +999,7 @@ internal sealed class RecentForm : Form
             if (message.Msg is 0x0200 or 0x0201 or 0x0202 or 0x0203) PointerDispatch = true;
             try { base.WndProc(ref message); }
             finally { PointerDispatch = wasPointer; }
+            if (message.Msg is 0x0115 or 0x020A or 0x0197) Scrolled?.Invoke(); // WM_VSCROLL, WM_MOUSEWHEEL, LB_SETTOPINDEX
         }
     }
 }

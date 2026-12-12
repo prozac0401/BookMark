@@ -42,6 +42,27 @@ internal static class RecentLifetimeChecks
             "RL03 a read completion and committed update reentering native destruction cannot refill the closing list");
         ReentrantClear(records, reopen: false, assert);
         ReentrantClear(records, reopen: true, assert);
+        AccessibleRowNames(assert);
+    }
+
+    private static void AccessibleRowNames(Action<bool, string> assert)
+    {
+        var file = Make("검토 문서", 2) with { Note = "private file note" };
+        var target = NotepadSnapshotPolicy.Create("작업 초안", "private snapshot body", 0, 0, true);
+        var snapshot = Make("작업 초안", 1) with { Target = target, NormalizedPath = target.Path, Note = "private draft note" };
+        Func<string, Task<SearchResults>> load = _ => Task.FromResult(new SearchResults([file, snapshot], false));
+        using var form = (Form)Activator.CreateInstance(RecentType, load)!;
+        Pump((Task)RecentType.GetMethod("OpenAsync")!.Invoke(form, null)!);
+        var list = (ListBox)RecentType.GetField("_items", Private)!.GetValue(form)!;
+        var provider = list.AccessibilityObject;
+        string? AccessibleName(Bookmark item) => provider.GetChild(list.Items.IndexOf(item))?.Name;
+
+        assert(AccessibleName(file) == file.DisplayName, "RL06 file row accessible name contains only its display name");
+        assert(AccessibleName(snapshot) == snapshot.DisplayName, "RL07 snapshot row accessible name omits the saved content, note and internal ID");
+        file = file with { DisplayName = "변경된 문서 이름" };
+        Pump((Task)RecentType.GetMethod("ReloadAsync")!.Invoke(form, [true])!);
+        assert(AccessibleName(file) == file.DisplayName && AccessibleName(snapshot) == snapshot.DisplayName,
+            "RL08 refreshed accessible rows use current display names");
     }
 
     private static void ReentrantClear(Bookmark[] records, bool reopen, Action<bool, string> assert)

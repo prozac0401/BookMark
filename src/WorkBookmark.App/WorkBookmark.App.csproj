@@ -10,6 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Content Include="Assets/FluentSystemIcons.LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="Assets/PdfPig.LICENSE.txt;Assets/PdfPig.NOTICES.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Assets/WorkBookmark.ico" LogicalName="WorkBookmark.Assets.WorkBookmark.ico" />
     <EmbeddedResource Include="Assets/WorkBookmark.Tray.ico" LogicalName="WorkBookmark.Assets.WorkBookmark.Tray.ico" />
     <ProjectReference Include="../WorkBookmark.Core/WorkBookmark.Core.csproj" />

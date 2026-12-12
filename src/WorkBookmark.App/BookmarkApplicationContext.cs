@@ -8,14 +8,14 @@ using WorkBookmark.Windows;
 
 namespace WorkBookmark.App;
 
-public sealed class BookmarkApplicationContext : ApplicationContext
+public sealed partial class BookmarkApplicationContext : ApplicationContext
 {
     private readonly IBookmarkRepository _repository;
     private readonly WorkerClient _worker;
     private readonly BrowserCaptureServer _browserServer;
     private readonly Func<WorkerRequest, CancellationToken, Task<WorkerResponse>> _captureWorker;
     private ResumeInputMonitor? _captureInput;
-    private CancellationTokenSource? _captureCancellation;
+    private CancellationTokenSource? _operationCancellation;
     private readonly string _dataDirectory;
     private readonly object _repositoryLock = new();
     private readonly SemaphoreSlim _settingsGate = new(1, 1);
@@ -69,7 +69,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
         };
         // Load the complete graph so older parents and children remain reachable
         // and search can retain the ancestors of a matching bookmark.
-        _recent = new RecentForm(_ => ReadAsync(() => new SearchResults(_repository.ListActive(), false)));
+        _recent = new RecentForm(_ => ReadAsync(() => new SearchResults(_repository.ListActiveSummaries(), false)));
         _recent.ResumeRequested += ResumeFromList;
         _recent.NoteRequested += bookmark => _ = EditNoteAsync(bookmark.Id);
         _recent.DeleteRequested += bookmark => _ = DeleteAsync(bookmark);
@@ -106,6 +106,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
         var menu = new ContextMenuStrip();
         menu.Items.Add("책갈피 보기", null, (_, _) => ShowBookmarks());
         menu.Items.Add("목록에서 찾기", null, (_, _) => ShowRecent());
+        ConfigureReminders(menu);
         _hideStickersMenu = new ToolStripMenuItem("스티커 모두 숨기기", null, (_, _) => _ = _stickers.HideAllAsync());
         _arrangeStickersMenu = new ToolStripMenuItem("스티커 위치 모으기");
         _arrangeStickersMenu.DropDownItems.Add("격자로 정렬", null, (_, _) => _ = _stickers.ArrangeAsync(StickerArrangementMode.Grid));
@@ -131,6 +132,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
         {
             await InitializeDisplayAsync();
             if (!_exiting) await ShowIntroductionAsync();
+            if (!_exiting) _reminderTimer.Start();
         }));
     }
 
@@ -209,7 +211,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
             TargetSnapshot snapshot = ForegroundSnapshot.Capture();
             if (!BeginOperation(id)) return;
             _captureInput = input;
-            _captureCancellation = cancellation;
+            _operationCancellation = cancellation;
             var request = new WorkerRequest(1, id, Operation.Capture, DateTimeOffset.UtcNow.AddSeconds(3), Snapshot: snapshot);
             Task<WorkerResponse> pending = _captureWorker(request, cancellation.Token);
             Notify("현재 작업 위치를 확인하는 중…");
@@ -251,7 +253,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
         {
             input?.Dispose();
             if (ReferenceEquals(_captureInput, input)) _captureInput = null;
-            if (ReferenceEquals(_captureCancellation, cancellation)) _captureCancellation = null;
+            if (ReferenceEquals(_operationCancellation, cancellation)) _operationCancellation = null;
             EndOperation(id);
         }
     }
@@ -316,6 +318,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
     {
         if (_exiting) return;
         _bookmarkRefreshVersions[bookmark.Id] = ++_bookmarkRefreshVersion;
+        UpdateReminderBookmark(bookmark.Id, bookmark);
         try
         {
             if (bookmark.DeletedAtUtc is null)
@@ -346,6 +349,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
             if (bookmark is not null) PublishBookmark(bookmark);
             else
             {
+                UpdateReminderBookmark(id, null);
                 _recent.Remove(id);
                 _stickers.Remove(id);
             }
@@ -376,6 +380,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
             foreach (var (id, row) in loaded.Rows)
             {
                 if (_bookmarkRefreshVersions[id] != versions[id]) continue;
+                UpdateReminderBookmark(id, row);
                 if (row is not null) current.Add(row);
                 else if ((_recent.FindBookmark(id) ?? _stickers.Forms.FirstOrDefault(form => form.Bookmark.Id == id)?.Bookmark) is { } removed)
                     current.Add(removed with { DeletedAtUtc = DateTimeOffset.UtcNow });
@@ -520,14 +525,29 @@ public sealed class BookmarkApplicationContext : ApplicationContext
         bool recordingResult = false;
         try
         {
-            bool webOffice = OfficeLocation.IsWebTarget(bookmark.Target);
             using var inputSignal = ResumeInputSignal.Create(id);
+            // Monitor input during the deferred snapshot read as well as worker startup.
+            using var input = new ResumeInputMonitor(() => { }, inputSignal);
+            if (bookmark.Target is { Kind: TargetKind.NotepadSnapshot, TextContent: null })
+            {
+                using var cancellation = new CancellationTokenSource();
+                _operationCancellation = cancellation;
+                Bookmark? stored;
+                try { stored = await ReadAsync(() => _repository.Get(bookmark.Id)); }
+                finally { _operationCancellation = null; }
+                if (_exiting || _exitRequested || _activeRequest != id || cancellation.IsCancellationRequested) return;
+                if (stored is not { DeletedAtUtc: null, Target.TextContent: not null })
+                    throw new BookmarkException(ResultCode.TargetUnavailable);
+                if ((stored.Target with { TextContent = null }) != bookmark.Target)
+                    throw new BookmarkException(ResultCode.ContextChanged);
+                bookmark = stored;
+            }
+            bool webOffice = OfficeLocation.IsWebTarget(bookmark.Target);
             var request = new WorkerRequest(1, id, Operation.Resume,
                 DateTimeOffset.UtcNow.AddSeconds(FrameProtocol.ResumeTimeoutSeconds(Operation.Resume, bookmark.Target)), baseline, bookmark.Target,
                 MonitorInput: true);
             // Input stops later navigation/focus changes, not the requested open or its
             // read-only verification. Killing the worker here lost successful open results.
-            using var input = new ResumeInputMonitor(() => { }, inputSignal);
             Task<WorkerResponse> pending = _worker.RunAsync(request);
             _ = ShowResumeProgressAsync(id, webOffice);
             WorkerResponse response = await pending;
@@ -602,7 +622,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
     private void CancelOperation()
     {
         if (!_operationInFlight) return;
-        _captureCancellation?.Cancel();
+        _operationCancellation?.Cancel();
         _worker.Cancel();
         Notify("관찰 중단을 요청했습니다. 이미 전달된 열기·이동은 나중에 완료될 수 있습니다.");
     }
@@ -964,7 +984,11 @@ public sealed class BookmarkApplicationContext : ApplicationContext
             if (_exiting || _activeRequest != id) return;
             if (response.RequestId != id || response.ProtocolVersion != 1 || response.Code != ResultCode.Validated)
             {
-                Notify(UiStyle.Result(response.Code) + (candidate.Kind == TargetKind.ExcelCell ? "\n기존 시트·셀을 유지할 수 없으면 원하는 위치에서 새 책갈피를 남겨 주세요." : "")); return;
+                if (candidate.Kind == TargetKind.PdfPage && response.Code is ResultCode.TargetUnavailable or ResultCode.UnsupportedTarget)
+                    Notify($"선택한 PDF에서 {candidate.PdfPage}쪽을 확인할 수 없습니다.\n암호가 필요한 PDF는 SumatraPDF에서 열고 해당 탭을 선택한 뒤 다시 시도해 주세요.", duration: 8000);
+                else
+                    Notify(UiStyle.Result(response.Code) + (candidate.Kind == TargetKind.ExcelCell ? "\n기존 시트·셀을 유지할 수 없으면 원하는 위치에서 새 책갈피를 남겨 주세요." : ""));
+                return;
             }
             using var preview = new RelinkPreviewForm(bookmark, candidate);
             if (preview.ShowDialog(DialogOwner()) != DialogResult.OK) return;
@@ -1083,6 +1107,8 @@ public sealed class BookmarkApplicationContext : ApplicationContext
     {
         if (_exiting) return;
         _exiting = true; _browserServer.Dispose(); _captureInput?.Dispose(); _worker.Cancel(); StartupRegistration.StopWorker();
+        _reminderTimer.Dispose();
+        _reminderPopup?.Dispose();
         _tray.Visible = false; _hotkeys.Dispose();
         _stickers.Dispose();
         _toast?.Close(); _note?.Dispose(); _webPage?.Dispose();
@@ -1106,7 +1132,7 @@ public sealed class BookmarkApplicationContext : ApplicationContext
         {
             // Stop accepting new editors/commands while the existing operation
             // and its save callbacks finish; otherwise exit could miss a new draft.
-            while ((_structureCommandPending || _mutatingBookmarks.Count > 0) && !_exiting) await Task.Delay(20);
+            while ((_structureCommandPending || _mutatingBookmarks.Count > 0 || _reminderWriting) && !_exiting) await Task.Delay(20);
             if (_exiting) return;
             if (!await _stickers.CommitPendingEditsAsync()) return;
             if (_note is { IsDisposed: false } note && !await note.CommitPendingEditAsync()) return;

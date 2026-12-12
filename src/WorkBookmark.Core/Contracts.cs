@@ -30,6 +30,11 @@ public interface IBookmarkRepository : IDisposable {
  CaptureCommit UpsertCapture(CapturedTarget target);
  SearchResults List(string query = "");
  IReadOnlyList<Bookmark> ListActive() => List().Items;
+ /// <summary>Active rows for display. Snapshot bodies may be omitted; use Get to load a complete bookmark.</summary>
+ IReadOnlyList<Bookmark> ListActiveSummaries() => ListActive();
+ IReadOnlyList<BookmarkReminder> ListReminders() => [];
+ /// <summary>Replace or clear an active bookmark's reminder only at the expected revision. Null expects no reminder.</summary>
+ bool TrySetReminder(Guid bookmarkId, Guid? expectedRevision, BookmarkReminder? value) => throw new BookmarkException(ResultCode.InvalidRequest);
  IReadOnlyList<Bookmark> ListDeleted(int limit = 100) => [];
  IReadOnlyList<StickerLayout> GetStickerLayouts() => [];
  void SaveStickerLayout(StickerLayout layout) => throw new BookmarkException(ResultCode.InvalidRequest);
@@ -46,6 +51,7 @@ public interface IBookmarkRepository : IDisposable {
  FolderDropCommit ApplyDrop(BookmarkDropRequest request) => throw new BookmarkException(ResultCode.InvalidRequest);
  FolderDropCommit SortChildren(Guid parentId, BookmarkSortMode mode) => throw new BookmarkException(ResultCode.InvalidRequest);
  Bookmark? Get(Guid id);
+ Bookmark? GetSummary(Guid id) => Get(id);
  void UpdateNote(Guid id, string note);
  void SoftDelete(Guid id);
  void Restore(Guid id);

@@ -27,7 +27,7 @@ internal static class Program
         // Keep a real message loop alive across fixtures. DoEvents alone uninstalls
         // the WinForms synchronization context when the final fixture form closes.
         bool stickerChecks = args.Length == 1 && args[0] is "--multi-selection-only" or "--stickers-only" or "--sticker-interaction-only" or "--inline-note-only" or "--sticker-layout-feedback-only" or "--note-read-visibility-only" or "--arrange-note-only" or "--hierarchy-only" or "--folders-only" or "--list-settings-only" or "--show-focus-only" or "--show-focus-component" or "--context-policy-only" or "--tree-panel-only" or "--tree-panel-dpi-only" or "--panel-policy-only" or "--list-policy-only" or "--list-lifetime-only" or "--tree-regression-only" or "--sticker-persistence-only";
-        if (args.Length > 0 && !stickerChecks) { RunSafely(args); return; }
+        if (args.Length > 0 && !stickerChecks && args[0] != "--reminders-only") { RunSafely(args); return; }
         using var dispatcher = new Control();
         _ = dispatcher.Handle;
         dispatcher.BeginInvoke((Action)(() =>
@@ -45,6 +45,12 @@ internal static class Program
     }
     private static void Run(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--startup-ownership")
+        {
+            StartupOwnershipChecks.Run(Assert);
+            Console.WriteLine($"RESULT: {Checks.Count} startup ownership checks passed.");
+            return;
+        }
         if (args.Length == 1 && args[0] == "--preview-sticker-interactions") { StickerInteractionChecks.Preview(); return; }
         if (args.Length == 3 && args[0] == "--manual-ui") { ManualUiAcceptance.Run(args[1], args[2]); return; }
         if (args.Length == 3 && args[0] == "--manual-note-regressions") { ManualUiAcceptance.Run(args[1], args[2], noteRegressions: true); return; }
@@ -53,6 +59,16 @@ internal static class Program
         if (args.Length == 3 && args[0] == "--manual-list-settings") { ManualListSettingsAcceptance.Run(args[1], args[2]); return; }
         if (args.Length == 3 && args[0] == "--sticker-worker" && args[2] == "--worker") { StickerOperationChecks.RunWorker(args[1]); return; }
         Console.OutputEncoding = Encoding.UTF8;
+        if (args.Length == 1 && args[0] == "--reminders-only")
+        {
+            ReminderEditorChecks.Run(Assert);
+            RecentReminderBellChecks.Run(Assert);
+            StickerReminderBellChecks.Run(Assert);
+            ReminderPopupFocusChecks.Run(Assert);
+            ReminderRuntimeChecks.Run(Assert);
+            Console.WriteLine($"RESULT: {Checks.Count} reminder checks passed.");
+            return;
+        }
         if (args.Length == 1 && args[0] == "--multi-selection-only")
         {
             RecentMultiSelectionChecks.Run(Assert);
@@ -203,6 +219,11 @@ internal static class Program
         }
         string data = Path.Combine(Path.GetTempPath(), "WorkBookmark-UiQa-" + Guid.NewGuid().ToString("N")); Directory.CreateDirectory(data);
         SettingsDisplayChecks.Run(Path.Combine(data, "display-settings"), Assert);
+        ReminderEditorChecks.Run(Assert);
+        RecentReminderBellChecks.Run(Assert);
+        StickerReminderBellChecks.Run(Assert);
+        ReminderPopupFocusChecks.Run(Assert);
+        ReminderRuntimeChecks.Run(Assert);
         StickerFormChecks.Run(Assert);
         StickerInteractionChecks.Run(Assert);
         StickerInlineNoteChecks.Run(Assert);
@@ -250,7 +271,8 @@ internal static class Program
         Assert(!check.CaptureRegistered && check.RecentRegistered, "old registration retained and pending reservation rolled back");
         Assert(!first.TryUpdate(new Hotkey(7, (int)Keys.F24), new Hotkey(7, (int)Keys.F24), out _), "duplicate shortcut pair refused");
         string target = Path.Combine(data, "한글 공백 (시험)", "WorkBookmark.exe"); Directory.CreateDirectory(Path.GetDirectoryName(target)!); File.WriteAllBytes(target, [0]);
-        byte[] bytes = (byte[])typeof(StartupRegistration).GetMethod("CreateShortcut", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, [target])!;
+        StartupOwnershipChecks.Run(Assert);
+        byte[] bytes = StartupOwnershipChecks.CreateShortcut(target);
         string shortcut = Path.Combine(data, "shortcut.lnk"); File.WriteAllBytes(shortcut, bytes);
         object shell = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("00021401-0000-0000-C000-000000000046"))!)!;
         try

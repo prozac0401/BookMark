@@ -43,6 +43,19 @@ $oldDotnetRoot = $env:DOTNET_ROOT
 $oldRollForward = $env:DOTNET_ROLL_FORWARD
 try {
     $env:DOTNET_ROOT = Split-Path -Parent $DotNetPath
+    # MSI needs this tiny executable before the old product is removed. Compile the shared
+    # ownership code for Windows' inbox .NET Framework with the repository's pinned Roslyn.
+    $sdkVersion = (Get-Content -LiteralPath (Join-Path $taskRoot 'global.json') -Raw | ConvertFrom-Json).sdk.version
+    $compiler = Join-Path $env:DOTNET_ROOT "sdk/$sdkVersion/Roslyn/bincore/csc.dll"
+    $framework = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319'
+    $baseLibrary = Join-Path $framework 'mscorlib.dll'
+    $systemLibrary = Join-Path $framework 'System.dll'
+    foreach ($file in @($compiler, $baseLibrary, $systemLibrary)) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing startup helper build requirement: $file" }
+    }
+    $shortcutHelper = Join-Path $workPath 'StartupShortcutAction.exe'
+    & $DotNetPath $compiler /nologo /noconfig /nostdlib+ /target:winexe /platform:x64 /deterministic+ /optimize+ /nullable:enable /warnaserror+ "/reference:$baseLibrary" "/reference:$systemLibrary" "/out:$shortcutHelper" (Join-Path $taskRoot 'installer/StartupShortcutAction.cs') (Join-Path $taskRoot 'src/WorkBookmark.App/StartupShortcut.cs') | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the MSI startup shortcut helper.' }
     # WiX 4's build-only .NET tool can use the repository SDK runtime. The MSI embeds no WiX executable.
     $env:DOTNET_ROLL_FORWARD = 'Major'
     if (-not (Test-Path -LiteralPath $wix)) {
@@ -136,7 +149,7 @@ try {
     }
     finally { $writer.Dispose() }
     $msiPath = Join-Path $outputPath "WorkBookmark-$version-win-x64.msi"
-    & $wix build (Join-Path $taskRoot 'installer/Package.wxs') (Join-Path $taskRoot 'installer/WorkBookmarkUI.wxs') (Join-Path $taskRoot 'installer/WorkBookmarkUI.ko-kr.wxl') $manifestPath @extensionPaths -culture ko-kr -arch x64 -d "Version=$version" -d "ProductCode=$(StableGuid ('product|' + $version))" -d "PublishDirectory=$publishPath" -d "InstallerAssetsDirectory=$installerAssetsPath" -intermediatefolder $workPath -pdbtype none -out $msiPath | Out-Host
+    & $wix build (Join-Path $taskRoot 'installer/Package.wxs') (Join-Path $taskRoot 'installer/WorkBookmarkUI.wxs') (Join-Path $taskRoot 'installer/WorkBookmarkUI.ko-kr.wxl') $manifestPath @extensionPaths -culture ko-kr -arch x64 -d "Version=$version" -d "ProductCode=$(StableGuid ('product|' + $version))" -d "PublishDirectory=$publishPath" -d "InstallerAssetsDirectory=$installerAssetsPath" -d "StartupShortcutHelper=$shortcutHelper" -intermediatefolder $workPath -pdbtype none -out $msiPath | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'MSI build or Windows Installer validation failed.' }
     & (Join-Path $PSScriptRoot 'test-msi.ps1') -MsiPath $msiPath -PublishDirectory $publishPath | Out-Host
     Write-Output $msiPath

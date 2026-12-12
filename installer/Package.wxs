@@ -6,6 +6,9 @@
     <SummaryInformation Description="WorkBookmark per-user Windows desktop installer" />
     <!-- Keep ProductLanguage and UpgradeCode compatible with the previously shipped MSI family. -->
     <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="더 최신 버전의 업무 책갈피가 이미 설치되어 있습니다." />
+    <Upgrade Id="BB5C5CA8-5BA0-4B01-875E-9E295690C711">
+      <UpgradeVersion Maximum="0.2.22" IncludeMaximum="yes" OnlyDetect="yes" Property="LEGACY_STARTUP_MSI" />
+    </Upgrade>
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/prozac0401/BookMark" />
@@ -49,31 +52,35 @@
         </Component>
       </Directory>
     </StandardDirectory>
-    <StandardDirectory Id="StartupFolder">
-      <Component Id="StartupShortcut" Guid="08612B66-9AA7-47E0-9789-A3B9B3FF080D" Bitness="always64"
-                 Condition="STARTUP_PREFERENCE &lt;&gt; &quot;#0&quot;">
-        <Shortcut Id="StartWorkBookmarkAtLogon" Name="WorkBookmark" Target="[INSTALLFOLDER]WorkBookmark.exe"
-                  Description="WorkBookmark per-user startup shortcut v1" WorkingDirectory="INSTALLFOLDER" Icon="WorkBookmarkIcon" />
-        <RegistryValue Root="HKCU" Key="Software\WorkBookmark\Installer" Name="Startup" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-      <Component Id="StartupCleanup" Guid="655DD4CB-202B-46AE-A69F-038530E7600D" Bitness="always64">
-        <!-- The application can recreate this same owned shortcut after an install with startup disabled. -->
-        <RemoveFile Id="RemoveOwnedStartupShortcut" Name="WorkBookmark.lnk" On="uninstall" />
-        <RegistryValue Root="HKCU" Key="Software\WorkBookmark\Installer" Name="StartupCleanup" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-    </StandardDirectory>
+    <Binary Id="StartupShortcutHelper" SourceFile="$(var.StartupShortcutHelper)" />
+    <Property Id="WorkBookmarkStartupOperation" Value="enable" />
+    <SetProperty Id="WorkBookmarkStartupOperation" Value="disable" After="InstallValidate" Sequence="execute"
+                 Condition="REMOVE ~= &quot;ALL&quot; OR STARTUP_PREFERENCE = &quot;#0&quot;" />
+    <CustomAction Id="GuardLegacyStartupShortcut" BinaryRef="StartupShortcutHelper"
+                  ExeCommand='guard "[INSTALLFOLDER]WorkBookmark.exe" [UILevel]' Return="check" />
+    <CustomAction Id="ApplyStartupShortcut" BinaryRef="StartupShortcutHelper"
+                  ExeCommand='[WorkBookmarkStartupOperation] "[INSTALLFOLDER]WorkBookmark.exe" [UILevel]'
+                  Execute="commit" Impersonate="yes" Return="check" />
+    <!-- MSI omits commit actions when its rollback policy is disabled. -->
+    <CustomAction Id="ApplyStartupShortcutWithoutRollback" BinaryRef="StartupShortcutHelper"
+                  ExeCommand='[WorkBookmarkStartupOperation] "[INSTALLFOLDER]WorkBookmark.exe" [UILevel]'
+                  Execute="deferred" Impersonate="yes" Return="check" />
     <CustomAction Id="StopWorkBookmark" FileRef="WorkBookmarkExecutable" ExeCommand="--installer-shutdown" Return="ignore" />
     <!-- Only the successful completion dialog can launch the app, in the interactive user's shell. -->
     <CustomAction Id="LaunchWorkBookmarkAfterInstall" BinaryRef="Wix4UtilCA_X64" DllEntry="WixUnelevatedShellExec"
                   Execute="immediate" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
+      <Custom Action="GuardLegacyStartupShortcut" Before="StopWorkBookmark"
+              Condition="NOT Installed AND WIX_UPGRADE_DETECTED AND LEGACY_STARTUP_MSI" />
       <Custom Action="StopWorkBookmark" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+      <Custom Action="ApplyStartupShortcut" Before="InstallFinalize"
+              Condition="ACTION = &quot;INSTALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT RollbackDisabled" />
+      <Custom Action="ApplyStartupShortcutWithoutRollback" Before="InstallFinalize"
+              Condition="ACTION = &quot;INSTALL&quot; AND NOT UPGRADINGPRODUCTCODE AND RollbackDisabled" />
     </InstallExecuteSequence>
     <Feature Id="WorkBookmarkFeature" Title="WorkBookmark" Level="1">
       <ComponentGroupRef Id="PublishedFiles" />
       <ComponentRef Id="StartMenuShortcut" />
-      <ComponentRef Id="StartupShortcut" />
-      <ComponentRef Id="StartupCleanup" />
       <ComponentRef Id="InstallFolderRegistration" />
     </Feature>
   </Package>

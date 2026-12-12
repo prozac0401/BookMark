@@ -63,7 +63,7 @@ public sealed partial class SqliteBookmarkRepository
         return new BookmarkUndoResult(entry.Patches.Select(patch => Guid.Parse(patch.Id)).Distinct().ToArray());
     });
 
-    private static bool IsUndoable(string operation) => operation is not ("resume" or "folder-expanded" or "sticker-layout");
+    private static bool IsUndoable(string operation) => operation is not ("resume" or "folder-expanded" or "sticker-layout" or "reminder");
 
     // Temporary triggers retain the first pre-command row only for identities actually touched.
     // The durable database receives no history tables/triggers. Inverses below contain only

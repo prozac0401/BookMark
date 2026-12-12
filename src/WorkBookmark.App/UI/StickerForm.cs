@@ -23,6 +23,8 @@ internal sealed class StickerForm : Form
     private readonly Button _collapse = new();
     private readonly Button _options = new();
     private readonly TitleButton _title = new();
+    private readonly PictureBox _reminderBell = new() { TabStop = false, Visible = false, AccessibleRole = AccessibleRole.Graphic };
+    private string? _reminderHint;
     private readonly Label _resumeStatus = new();
     private readonly ImeTextBox _noteEditor = new();
     private readonly Label _noteStatus = new();
@@ -39,9 +41,10 @@ internal sealed class StickerForm : Form
     private readonly ToolStripMenuItem _detachMenu;
     private readonly ToolStripMenuItem _colorMenu;
     private readonly ToolStripMenuItem _noteMenu, _folderToggleMenu, _renameFolderMenu, _createFolderMenu;
+    private readonly ToolStripMenuItem _reminderMenu;
     private readonly ToolStripMenuItem _sortNameMenu, _sortRecentMenu;
     private readonly ToolStripMenuItem _moveMenu, _hideMenu;
-    private readonly ToolTip _tooltip = new() { AutoPopDelay = 12000, InitialDelay = 500, ReshowDelay = 100 };
+    private readonly ToolTip _tooltip = new() { AutoPopDelay = 12000, InitialDelay = 500, ReshowDelay = 100, ShowAlways = true };
     private readonly Icon _ownedIcon;
     private readonly Font _bodyFont;
     private readonly Font _titleFont;
@@ -130,6 +133,9 @@ internal sealed class StickerForm : Form
     }
     public event Action<Bookmark>? ResumeRequested;
     public event Action<Bookmark>? NoteRequested;
+    public event Action<Bookmark>? ReminderRequested;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<Guid, string?>? ReminderSummary { get; set; }
     public event Action<Bookmark>? DeleteRequested;
     public event Action<Bookmark>? RelinkRequested;
     public event Action<Bookmark>? DetachRequested;
@@ -421,6 +427,10 @@ internal sealed class StickerForm : Form
         _title.DragRequested += (_, _) => BeginPointerMove(_title.DragOrigin);
         _title.MouseDown += SelectionPointerDown;
         _title.MouseUp += SelectionPointerUp;
+        _reminderBell.Paint += (_, e) => ReminderBell.Draw(e.Graphics, _reminderBell.ClientRectangle);
+        _reminderBell.MouseDown += DragHeader;
+        _reminderBell.Cursor = Cursors.SizeAll;
+        _reminderBell.ContextMenuStrip = _menu;
         _resumeStatus.Font = _smallFont;
         _resumeStatus.UseCompatibleTextRendering = false; // Match the GDI line height used by OnLayout.
         _resumeStatus.ForeColor = Color.FromArgb(138, 80, 43);
@@ -468,6 +478,10 @@ internal sealed class StickerForm : Form
         });
         _colorMenu = BookmarkColors.CreateMenu(() => Bookmark, (value, color) => ColorChangeRequested?.Invoke(value, color), () => !_busy && !_noteSaving);
         _noteMenu = new ToolStripMenuItem("메모 편집", null, (_, _) => RequestNoteEdit()) { ShortcutKeyDisplayString = "Ctrl+E" };
+        _reminderMenu = new ToolStripMenuItem("업무 알림…", null, (_, _) =>
+        {
+            if (!Bookmark.IsFolder && !_busy && !IsEditingNote) ReminderRequested?.Invoke(Bookmark);
+        });
         _folderToggleMenu = new ToolStripMenuItem("폴더 열기", null, (_, _) => RequestFolderToggle());
         _renameFolderMenu = new ToolStripMenuItem("이름 변경", null, (_, _) => RequestNoteEdit()) { ShortcutKeyDisplayString = "F2" };
         _createFolderMenu = new ToolStripMenuItem("새 폴더", null, (_, _) =>
@@ -485,7 +499,7 @@ internal sealed class StickerForm : Form
         _moveMenu = new ToolStripMenuItem("스티커 이동", null, (_, _) => BeginWindowMove());
         _hideMenu = new ToolStripMenuItem("이 스티커 숨기기", null, (_, _) => RequestHide()) { ShortcutKeyDisplayString = "Esc" };
         _menu.Items.AddRange([
-            _folderToggleMenu, _renameFolderMenu, _createFolderMenu, _sortNameMenu, _sortRecentMenu, _noteMenu,
+            _folderToggleMenu, _renameFolderMenu, _createFolderMenu, _sortNameMenu, _sortRecentMenu, _noteMenu, _reminderMenu,
             _collapseMenu,
             _colorMenu,
             _detachMenu,
@@ -509,7 +523,7 @@ internal sealed class StickerForm : Form
         _resume.ContextMenuStrip = _menu;
         _resumeStatus.ContextMenuStrip = _menu;
         MouseDown += DragHeader;
-        foreach (Control dragSurface in new Control[] { this, _treeMark, _header, _typeIcon, _kind })
+        foreach (Control dragSurface in new Control[] { this, _treeMark, _header, _typeIcon, _kind, _reminderBell })
         {
             dragSurface.MouseDown += SelectionPointerDown;
             dragSurface.MouseUp += SelectionPointerUp;
@@ -537,7 +551,7 @@ internal sealed class StickerForm : Form
             if (e.Button == MouseButtons.Left) BeginPointerResize();
         };
         _tooltip.SetToolTip(_resizeGrip, "드래그하여 크기 조절 · 접힌 스티커는 너비 조절");
-        Controls.AddRange([_header, _treeMark, _title, _resumeStatus, _noteEditor, _noteStatus, _cancelNote, _delete, _resume, _resizeGrip]);
+        Controls.AddRange([_header, _treeMark, _title, _reminderBell, _resumeStatus, _noteEditor, _noteStatus, _cancelNote, _delete, _resume, _resizeGrip]);
         foreach (Control control in new Control[] { _title, _resume, _noteEditor, _cancelNote })
             control.Enter += (_, _) => { if (_treeEmbedded) RequestGroupActivation?.Invoke(this); };
         _layoutReady = true;
@@ -622,6 +636,16 @@ internal sealed class StickerForm : Form
         UpdateBookmark(Bookmark);
     }
 
+    internal void SetReminderHint(string? hint)
+    {
+        if (IsDisposed || _reminderHint == hint) return;
+        _reminderHint = hint;
+        _reminderBell.AccessibleName = hint;
+        _tooltip.SetToolTip(_reminderBell, hint);
+        _reminderBell.Visible = _reminderHint is not null && !IsEditingNote;
+        PerformLayout();
+    }
+
     private void UpdateTreeMark()
     {
         _treeMark.Text = Bookmark.IsFolder ? _childCount > 99 ? "99+" : _childCount.ToString(CultureInfo.InvariantCulture) : _treeDepth > 0 ? "↳" : "┬";
@@ -677,7 +701,7 @@ internal sealed class StickerForm : Form
         var palette = BookmarkColors.Get(Bookmark.Color);
         Color paper = _dropTarget ? Color.FromArgb(209, 235, 225) : palette.Paper;
         BackColor = paper;
-        foreach (Control control in new Control[] { _header, _typeIcon, _kind, _treeMark, _title, _resumeStatus, _noteEditor, _noteStatus, _collapse, _options, _cancelNote, _delete, _resizeGrip })
+        foreach (Control control in new Control[] { _header, _typeIcon, _kind, _treeMark, _title, _reminderBell, _resumeStatus, _noteEditor, _noteStatus, _collapse, _options, _cancelNote, _delete, _resizeGrip })
             control.BackColor = paper;
         foreach (Button button in new Button[] { _title, _collapse, _options, _cancelNote, _delete })
         {
@@ -995,6 +1019,7 @@ internal sealed class StickerForm : Form
         _header.Visible = false;
         _delete.Visible = false;
         _title.Visible = !editing;
+        _reminderBell.Visible = !editing && _reminderHint is not null;
         _treeMark.Visible = !editing && (Bookmark.IsFolder || _treeDepth > 0 || _childCount > 0);
         _resume.Visible = !IsCollapsed && !editing;
         _resumeStatus.Visible = false;
@@ -1119,6 +1144,9 @@ internal sealed class StickerForm : Form
         if (!_layoutReady) return;
         int gap = Px(6), width = ClientSize.Width;
         int contentLeft = gap + _treeIndent;
+        bool showBell = !IsEditingNote && _reminderHint is not null;
+        // On a narrow embedded row, shrink the decorative indent first.
+        if (showBell && _treeEmbedded) contentLeft = Math.Clamp(contentLeft, gap, Math.Max(gap, width - Px(80)));
         int rowHeight = Px(DefaultClientSize.Height), actionSize = Px(28);
         _resume.SetBounds(contentLeft, (rowHeight - actionSize) / 2, actionSize, actionSize);
         int titleHeight = _title.OneLineHeight + Px(2);
@@ -1129,6 +1157,12 @@ internal sealed class StickerForm : Form
         int gripSize = Px(14);
         _resizeGrip.SetBounds(width - gripSize - Px(2), ClientSize.Height - gripSize - Px(2), gripSize, gripSize);
         int titleRight = width - (_treeEmbedded ? 0 : gripSize) - Px(4);
+        if (showBell)
+        {
+            int bell = Px(16);
+            _reminderBell.SetBounds(titleRight - bell, (rowHeight - bell) / 2, bell, bell);
+            titleRight = _reminderBell.Left - Px(2);
+        }
         _title.SetBounds(titleLeft, Math.Max(0, (rowHeight - titleHeight) / 2), Math.Max(0, titleRight - titleLeft), titleHeight);
         // Failures belong to the shortcut icon and its tooltip, never a second row.
         _resumeStatus.Bounds = Rectangle.Empty;
@@ -1318,6 +1352,8 @@ internal sealed class StickerForm : Form
         _copyMenu.Text = Bookmark.Target.Kind == TargetKind.NotepadSnapshot ? "보관 ID 복사" : "전체 경로/URL 복사";
         _copyMenu.Visible = !Bookmark.IsFolder;
         _noteMenu.Visible = !Bookmark.IsFolder;
+        ReminderEditorForm.UpdateMenu(_reminderMenu, Bookmark, ReminderSummary);
+        _reminderMenu.Enabled = !_busy && !IsEditingNote;
         _folderToggleMenu.Visible = _renameFolderMenu.Visible = Bookmark.IsFolder;
         _sortNameMenu.Visible = _sortRecentMenu.Visible = Bookmark.IsFolder;
         _sortNameMenu.Enabled = _sortRecentMenu.Enabled = !_busy && !IsEditingNote;

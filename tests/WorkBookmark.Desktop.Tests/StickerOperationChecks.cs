@@ -114,15 +114,51 @@ internal static class StickerOperationChecks
         assert(repository.Get(first.Id)!.Note == "첫 스티커에서 바뀐 최종 메모" &&
             repository.Get(second.Id)!.Note == "두 번째 스티커의 독립적인 메모" && origin.ContainsFocus,
             "SO12 leaving the second sticker commits its own draft and preserves the first sticker's stored note");
+
+        var saved = repository.UpsertCapture(SnapshotFixture()).Bookmark;
+        var recent = Field<Form>(context, "_recent");
+        Pump((Task)recent.GetType().GetMethod("OpenAsync")!.Invoke(recent, null)!);
+        Bookmark Summary() => (Bookmark)Invoke(recent, "FindBookmark", saved.Id)!;
+        var summary = Summary();
+        assert(summary.Target == (saved.Target with { TextContent = null }),
+            "SO13 the real recent list reads snapshot metadata without the saved body");
+        Invoke(context, "ResumeFromList", summary);
+        PumpUntil(() => Field<bool>(context, "_operationInFlight"));
+        PumpUntil(() => !Field<bool>(context, "_operationInFlight"));
+        assert(repository.Get(saved.Id)!.LastResumeResult == ResultCode.PositionRestored && File.Exists(release + ".snapshot") &&
+            Summary().Target.TextContent is null,
+            "SO14 resuming a summary sends the original text and selection to the worker without retaining the body in the list");
+
+        File.Delete(release + ".snapshot");
+        var beforeCancel = repository.Get(saved.Id);
+        Task pending;
+        lock (Field<object>(context, "_repositoryLock"))
+        {
+            pending = (Task)Invoke(context, "ResumeAsync", summary, null)!;
+            Invoke(context, "CancelOperation");
+        }
+        Pump(pending);
+        assert(!File.Exists(release + ".snapshot") && repository.Get(saved.Id) == beforeCancel,
+            "SO16 cancelling during the deferred read prevents worker launch and history changes");
+
+        repository.SoftDelete(saved.Id);
+        var deleted = repository.Get(saved.Id);
+        Pump((Task)Invoke(context, "ResumeAsync", summary, null)!);
+        assert(!File.Exists(release + ".snapshot") && repository.Get(saved.Id) == deleted,
+            "SO15 a stale summary cannot send a deleted snapshot to the worker or update its history");
     }
+
+    private static CapturedTarget SnapshotFixture() => NotepadSnapshotPolicy.Create("초안", "첫 줄\n선택한 글", 4, 7, true);
 
     internal static void RunWorker(string release)
     {
         var request = FrameProtocol.ReadAsync<WorkerRequest>(Console.OpenStandardInput(), CancellationToken.None).GetAwaiter().GetResult();
         var watch = Stopwatch.StartNew();
         while (!File.Exists(release) && watch.Elapsed < TimeSpan.FromSeconds(12)) Thread.Sleep(5);
+        if (request.Target?.Kind == TargetKind.NotepadSnapshot) File.WriteAllText(release + ".snapshot", "received");
+        bool expected = request.Target?.Kind != TargetKind.NotepadSnapshot || request.Target == SnapshotFixture();
         var response = new WorkerResponse(FrameProtocol.Version, request.RequestId,
-            File.Exists(release) ? ResultCode.PositionRestored : ResultCode.ResumeOutcomeUnknown);
+            File.Exists(release) && expected ? ResultCode.PositionRestored : ResultCode.ResumeOutcomeUnknown);
         FrameProtocol.WriteAsync(Console.OpenStandardOutput(), response, CancellationToken.None).GetAwaiter().GetResult();
     }
 

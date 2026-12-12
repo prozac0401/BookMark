@@ -99,6 +99,9 @@ internal static class StickerStartupChecks
                 "SS07 startup, capture and reveal never request resume or open a bookmarked target");
         }
         finally { context.ExitThread(); }
+        // ExitThread flushes pending layouts asynchronously. Wait for that write
+        // before simulating the user's next layout, so it cannot overwrite SS11.
+        PumpUntil(() => Field<bool>(context, "_exiting"));
 
         // The compact root fits here, but its historical expanded height does
         // not. Restoring that old height before clamping would shift the anchor.
@@ -214,6 +217,10 @@ internal static class StickerStartupChecks
                 var compact = Forms().Single(form => BookmarkFor(form).Id == first.Id);
                 var restored = Forms().Single(form => BookmarkFor(form).Id == custom.Id);
                 var restoredRecordedDpi = Forms().Single(form => BookmarkFor(form).Id == recordedDpi.Id);
+                // Check persisted data after automatic layout writes, independently of timer speed.
+                var flush = (Task)Invoke(manager, "SavePendingAsync")!;
+                PumpUntil(() => flush.IsCompleted);
+                flush.GetAwaiter().GetResult();
                 var expectedRecordedBounds = (Rectangle)managerType.GetMethod("RestoreBounds", BindingFlags.Static | BindingFlags.NonPublic)!
                     .Invoke(null, [expectedRecordedDpi, screen.WorkingArea, restoredRecordedDpi.DeviceDpi, restoredRecordedDpi.MinimumSize])!;
                 var expected = (Rectangle)managerType.GetMethod("RestoreBounds", BindingFlags.Static | BindingFlags.NonPublic)!
@@ -228,6 +235,9 @@ internal static class StickerStartupChecks
             }
             finally { context.ExitThread(); }
         }
+        var afterExit = repository.GetStickerLayouts().ToDictionary(layout => layout.BookmarkId);
+        assert(afterExit[custom.Id] == customLayout && afterExit[recordedDpi.Id] == expectedRecordedDpi,
+            $"SS19 closing stickers upgraded from version {previousVersion} preserves historical heights on disk");
     }
 
     private static void EmptyAndInvalidStartup(string directory, Action<bool, string> assert)

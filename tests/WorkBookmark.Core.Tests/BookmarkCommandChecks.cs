@@ -12,7 +12,7 @@ internal static class BookmarkCommandChecks
         try
         {
             Run("CMD01 Version 8 migration backs up and preserves sibling projection, raw layouts and capture history", Migration);
-            Run("CMD02 Failed version 9 migration preserves the source and permits retry", MigrationFailure);
+            Run("CMD02 Failed migration from version 8 preserves the source and permits retry", MigrationFailure);
             Run("CMD03 Reorder, append and detach preserve history and use source-removed insertion positions", Ordering);
             Run("CMD04 Group replaces its target slot, opens, and preserves empty source folders", Grouping);
             Run("CMD05 Session undo unwinds content and grouping while preserving view/resume changes", UndoSequence);
@@ -58,7 +58,7 @@ internal static class BookmarkCommandChecks
             Check(BookmarkTree.Flatten(migrated.ListActive()).Select(row => row.Bookmark.Id).SequenceEqual(BookmarkTree.Flatten(original).Select(row => row.Bookmark.Id)), "Migration retains the exact prior sibling projection.");
             Check(migrated.ListActive().SequenceEqual(original.Select(item => item with { SiblingOrder = -item.CaptureSequence })), "Only sibling order is added to bookmarks.");
             Check(migrated.GetStickerLayouts().SequenceEqual(layouts), "Old custom child coordinates remain intact as legacy layout data.");
-            using (var db = Open(path)) Check(Scalar(db, "PRAGMA user_version") == 9 && Scalar(db, "SELECT count(*) FROM retained_extension") == 1, "Version and unrelated content.");
+            using (var db = Open(path)) Check(Scalar(db, "PRAGMA user_version") == 10 && Scalar(db, "SELECT count(*) FROM retained_extension") == 1, "Version and unrelated content.");
             string backup = Directory.GetFiles(root, Path.GetFileName(path) + ".pre-migration-*.bak").Single();
             using var old = Open(backup);
             Check(Scalar(old, "PRAGMA user_version") == 8 && Scalar(old, "SELECT count(*) FROM pragma_table_info('bookmarks') WHERE name='sibling_order'") == 0, "The backup is the exact v8 schema.");
@@ -304,6 +304,7 @@ internal static class BookmarkCommandChecks
     private static void Downgrade(string path)
     {
         using var db = Open(path);
-        Execute(db, "DROP INDEX bookmark_sibling_order; ALTER TABLE bookmarks DROP COLUMN sibling_order; PRAGMA user_version=8;");
+        Execute(db, "DROP TRIGGER remove_deleted_reminder; DROP TABLE bookmark_reminders; " +
+            "DROP INDEX bookmark_sibling_order; ALTER TABLE bookmarks DROP COLUMN sibling_order; PRAGMA user_version=8;");
     }
 }
